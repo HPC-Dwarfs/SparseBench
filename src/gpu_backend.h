@@ -56,6 +56,8 @@
 #define gpuMemcpyHostToDevice GCXX_RUNTIME_BACKEND(MemcpyHostToDevice)
 #define gpuMemcpyDeviceToHost GCXX_RUNTIME_BACKEND(MemcpyDeviceToHost)
 #define gpuMemcpyDeviceToDevice GCXX_RUNTIME_BACKEND(MemcpyDeviceToDevice)
+/* Direction inferred from the pointers (UVA): host or device on either side. */
+#define gpuMemcpyDefault GCXX_RUNTIME_BACKEND(MemcpyDefault)
 
 /* --- Portable convenience wrappers -------------------------------- */
 #define gpuMalloc(ptr, size) GCXX_RUNTIME_BACKEND(Malloc)((ptr), (size))

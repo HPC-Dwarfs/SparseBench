@@ -29,10 +29,10 @@ INCLUDES  =
 LIBS      = -lcudart -lm
 
 # Dense eigensolver for the ChebFD GPU path (ortho Gram + Rayleigh-Ritz):
-#   JACOBI   (default) host cyclic Jacobi
-#   CUSOLVER cusolverDnXsyevd on the device; SPARSEBENCH_EIGEN=jacobi at
-#            runtime switches the same binary back to Jacobi.
-CHEB_EIGEN ?= JACOBI
+#   CUSOLVER (default) cusolverDnXsyevd on the device; SPARSEBENCH_EIGEN=jacobi
+#            at runtime switches the same binary to host Jacobi
+#   JACOBI   host cyclic Jacobi only (no cuSOLVER dependency)
+CHEB_EIGEN ?= CUSOLVER
 ifeq ($(strip $(CHEB_EIGEN)),CUSOLVER)
 DEFINES  += -DCHEB_EIGEN_CUSOLVER
 LIBS     += -lcusolver

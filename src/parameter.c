@@ -71,6 +71,7 @@ void initParameter(Parameter *param)
   param->device    = 0;
   param->allocType = ALLOC_MANAGED;
   param->chebNb    = 0;
+  param->chebStream = 0;
   // NTS : if spectrum bounds unpassed Gershgorin is used
   // NTS : lancozs kern mu=2 used by paper
   param->cheb.a           = 0.0;
@@ -147,6 +148,7 @@ void readParameter(Parameter *param, const char *filename)
       // NTS : allocTypeFromName validates and exits on typos
       PARSE_KEY("gpu_alloc", param->allocType, allocTypeFromName, NO_FLAG);
       PARSE_KEY("cheb_nb", param->chebNb, atoi, NO_FLAG);
+      PARSE_KEY("cheb_stream", param->chebStream, atoi, NO_FLAG);
       if (strcmp(tok, "gpu_stream_mb") == 0) {
         fprintf(stderr,
             "Warning: gpu_stream_mb is obsolete (the matrix is device-resident and "
@@ -222,5 +224,8 @@ void printParameter(Parameter *param)
     printf("\tstreamed sub-block width cheb_nb: %d%s\n",
         param->chebNb,
         param->chebNb > 0 ? "" : " (default 16)");
+    printf("\tsearch space cheb_stream: %d (%s)\n",
+        param->chebStream,
+        param->chebStream ? "always streamed" : "device-resident when it fits");
   }
 }

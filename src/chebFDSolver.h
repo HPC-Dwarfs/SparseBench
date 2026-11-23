@@ -23,20 +23,15 @@ extern void gershgorinBounds(CommType *comm, Matrix *A, double *a_out, double *b
 extern void applyFilter(Matrix *A, ChebFilter *f, DMatrix *X, DMatrix *U, DMatrix *W);
 
 #if defined(RUNTIME_BACKEND_IS_CUDA) || defined(RUNTIME_BACKEND_IS_HIP)
-// GPU only, Step 6 on a streamed search space: rank-revealing Cholesky-QR
-// (Loewdin form: Y <- Y V diag(lambda^-1/2) from the eigenpairs of Y^T Y,
-// directions with sqrt(lambda) < tol dropped), `passes` times (2 = CGS2-level
-// orthogonality). Y is the pinned host block at stride nc; on return it is
-// repacked to stride m. G / eval / evec are nc*nc / nc / nc*nc host scratch.
+// GPU only, Step 6: rank-revealing Cholesky-QR (Loewdin form: Y <- Y V
+// diag(lambda^-1/2) from the eigenpairs of Y^H Y, directions with
+// sqrt(lambda) < tol dropped), `passes` times (2 = CGS2-level
+// orthogonality), entirely on the device. Y is the host block registered
+// with the stream (device copy when resident), at stride nc; on return it
+// is repacked to stride m, the returned rank.
 struct GpuVectorStream;
-extern int chebOrthoCholQR2(struct GpuVectorStream *vs,
-    V_ELE *Y,
-    int nc,
-    double tol,
-    V_ELE *G,
-    double *eval,
-    V_ELE *evec,
-    int passes);
+extern int chebOrthoCholQR2(
+    struct GpuVectorStream *vs, V_ELE *Y, int nc, double tol, int passes);
 #endif
 
 // Step 6: rank-revealing CGS2 of the nr x nc row-major block e; returns the

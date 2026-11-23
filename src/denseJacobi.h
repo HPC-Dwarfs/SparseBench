@@ -7,8 +7,16 @@
 
 #include "vtype.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // Self-contained cyclic Jacobi eigensolver for a real-symmetric or
 // complex-Hermitian matrix
 void jacobiEigen(V_ELE *a, int n, double *eval, V_ELE *evec);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // __DENSEJACOBI_H_

@@ -42,6 +42,9 @@ typedef struct {
                           by ChebFD (matrix managed, blocks pinned) */
   int chebNb;          /* cheb_nb: columns per streamed search-space sub-block
                           (0 = default 16); GPU build, ChebFD only */
+  int chebStream;      /* cheb_stream: 1 = always stream the search space from
+                          pinned host memory; 0 (default) = keep it in device
+                          memory when it fits. GPU build, ChebFD only */
   ChebFDParam cheb;    // NTS : compostion to keep struct clean
 } Parameter;
 

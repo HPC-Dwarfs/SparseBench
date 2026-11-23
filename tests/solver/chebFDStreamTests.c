@@ -320,10 +320,8 @@ static int testUpdateAndOrtho(void)
 
     /* Cholesky-QR2: full rank -> m = NS and Y^H Y = I. */
     V_ELE *G     = (V_ELE *)allocate(ARRAY_ALIGNMENT, (size_t)NS * NS * sizeof(V_ELE));
-    double *eval = (double *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(double));
-    V_ELE *evec  = (V_ELE *)allocate(ARRAY_ALIGNMENT, (size_t)NS * NS * sizeof(V_ELE));
     memcpy(yH.entries, y0.entries, sz * sizeof(V_ELE));
-    int m = chebOrthoCholQR2(vs, yH.entries, NS, 1e-8, G, eval, evec, 2);
+    int m = chebOrthoCholQR2(vs, yH.entries, NS, 1e-8, 2);
     CHECK(m == NS, "full-rank block: m=%d, expected %d", m, NS);
     if (m > 0) {
       gpu_vstream_gram(vs, yH.entries, NULL, m, G);
@@ -344,16 +342,48 @@ static int testUpdateAndOrtho(void)
     for (CG_UINT r = 0; r < vecRows; r++) {
       yH.entries[r * NS + 3] = yH.entries[r * NS + 1];
     }
-    m = chebOrthoCholQR2(vs, yH.entries, NS, 1e-8, G, eval, evec, 2);
+    m = chebOrthoCholQR2(vs, yH.entries, NS, 1e-8, 2);
     CHECK(m == NS - 1, "rank-deficient block: m=%d, expected %d", m, NS - 1);
     if (m > 0) {
       gpu_vstream_gram(vs, yH.entries, NULL, m, G);
       double offd = maxDevFromIdentity(G, m);
       CHECK(offd < 1e-12, "Y^H Y - I max|.|=%.3e after rank-deficient CholQR2", offd);
     }
+
+    /* Same two cases on a device-resident search space: the block is
+     * uploaded once by gpu_vstream_attach and never comes back, so the
+     * checks read it through the stream's Gram (which resolves yH to the
+     * device copy). Also covers the resident update's buffer swap. */
+    GpuVectorStream *vr = gpu_vstream_create(&A, NS, 3, tinyChunkBytes(NS), 0, 1);
+    CHECK(vr != NULL && gpu_vstream_is_resident(vr), "resident gpu_vstream_create failed");
+    if (vr != NULL && gpu_vstream_is_resident(vr)) {
+      memcpy(yH.entries, y0.entries, sz * sizeof(V_ELE));
+      gpu_vstream_attach(vr, yH.entries, NULL, NS);
+      m = chebOrthoCholQR2(vr, yH.entries, NS, 1e-8, 2);
+      CHECK(m == NS, "resident full-rank block: m=%d, expected %d", m, NS);
+      if (m > 0) {
+        gpu_vstream_gram(vr, yH.entries, NULL, m, G);
+        double offd = maxDevFromIdentity(G, m);
+        CHECK(offd < 1e-12, "resident Y^H Y - I max|.|=%.3e after CholQR2", offd);
+      }
+      memcpy(yH.entries, y0.entries, sz * sizeof(V_ELE));
+      for (CG_UINT r = 0; r < vecRows; r++) {
+        yH.entries[r * NS + 3] = yH.entries[r * NS + 1];
+      }
+      gpu_vstream_attach(vr, yH.entries, NULL, NS);
+      m = chebOrthoCholQR2(vr, yH.entries, NS, 1e-8, 2);
+      CHECK(m == NS - 1, "resident rank-deficient block: m=%d, expected %d", m, NS - 1);
+      if (m > 0) {
+        gpu_vstream_gram(vr, yH.entries, NULL, m, G);
+        double offd = maxDevFromIdentity(G, m);
+        CHECK(offd < 1e-12, "resident Y^H Y - I max|.|=%.3e after rank-deficient CholQR2",
+            offd);
+      }
+    }
+    if (vr != NULL) {
+      gpu_vstream_free(vr);
+    }
     deallocate(G);
-    deallocate(eval);
-    deallocate(evec);
     gpu_vstream_free(vs);
   }
 

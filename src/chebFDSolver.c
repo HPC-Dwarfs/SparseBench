@@ -10,7 +10,6 @@
 
 #include "allocate.h"
 #include "chebFilter.h"
-#include "denseEigen.h"
 #include "denseJacobi.h"
 #include "kernel_dispatch.h"
 #include "matrix.h"
@@ -21,6 +20,7 @@
 #include "vtype.h"
 
 #if defined(RUNTIME_BACKEND_IS_CUDA) || defined(RUNTIME_BACKEND_IS_HIP)
+#include "denseEigen.h"
 #define CHEB_GPU 1
 /* Default columns per streamed search-space sub-block (cheb_nb 0). */
 #define CHEB_DEFAULT_NB 16
@@ -306,50 +306,14 @@ int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol)
 }
 
 #if CHEB_GPU
-/* Step 6 on a streamed search space: rank-revealing Cholesky-QR in Loewdin
- * form. Per pass: G = Y^T Y (one row-chunk pass), eigenpairs of the m x m G
- * on the host, drop directions with sqrt(lambda) < tol, then one block
- * update Y <- Y V diag(lambda^-1/2) written at the new stride. Two passes
- * give CGS2-level orthogonality; ~6 block transfers instead of the ~4*nc
- * full-block passes of column-wise CGS2. */
-int chebOrthoCholQR2(GpuVectorStream *vs,
-    V_ELE *Y,
-    int nc,
-    double tol,
-    V_ELE *G,
-    double *eval,
-    V_ELE *evec,
-    int passes)
+/* Step 6 on the GPU: rank-revealing Cholesky-QR in Loewdin form. Per pass:
+ * G = Y^H Y, eigenpairs of the m x m G, drop directions with
+ * sqrt(lambda) < tol, then Y <- Y V diag(lambda^-1/2) at the new stride --
+ * all on the device; only the new rank comes back. Two passes give
+ * CGS2-level orthogonality. */
+int chebOrthoCholQR2(GpuVectorStream *vs, V_ELE *Y, int nc, double tol, int passes)
 {
-  int m = nc;
-  for (int pass = 0; pass < passes && m > 0; pass++) {
-    gpu_vstream_gram(vs, Y, NULL, m, G);
-    denseEigen(G, m, eval, evec);
-
-    /* denseEigen returns eval ascending, so the linearly dependent
-     * directions (sqrt(lambda) < tol) are a leading prefix: drop it. */
-    int j0 = 0;
-    while (j0 < m && sqrt(fmax(eval[j0], 0.0)) < tol) {
-      j0++;
-    }
-    int mNew = m - j0;
-    if (mNew == 0) {
-      return 0;
-    }
-    /* B (m x mNew, row-major) = kept eigenvectors scaled by lambda^-1/2
-     * (the Loewdin scaling is real even for complex G). G is no longer
-     * needed and is at least m*m: reuse it for B. */
-    V_ELE *B = G;
-    for (int j = j0; j < m; j++) {
-      double inv = 1.0 / sqrt(eval[j]);
-      for (int i = 0; i < m; i++) {
-        B[(size_t)i * mNew + (j - j0)] = evec[(size_t)i * m + j] * (V_ELE)inv;
-      }
-    }
-    gpu_vstream_update(vs, Y, m, B, mNew);
-    m = mNew;
-  }
-  return m;
+  return gpu_vstream_orthoCholQR2(vs, Y, nc, tol, passes);
 }
 #endif
 
@@ -561,6 +525,8 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
   (void)w;
   (void)avbuf;
   (void)evk;
+  (void)H; /* the dense m x m work stays on the device */
+  (void)evec;
 #endif
 
   // Alg. 3.1, Step 4: construct NS random search vectors (host block).
@@ -582,7 +548,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
   NVTX_RANGE_PUSH_C("ChebFD.setup.prefetch", NVTX_C_SETUP);
   gpu_matrix_prefetch(A);
   NVTX_RANGE_POP();
-  GpuVectorStream *vs = gpu_vstream_init(A, NS, nb, 0, param->verbose);
+  GpuVectorStream *vs = gpu_vstream_create(A, NS, nb, 0, param->verbose, !param->chebStream);
   if (vs == NULL) {
     if (commIsMaster(comm)) {
       printf("ChebFD: gpu_vstream_init failed (bad arguments?).\n");
@@ -592,11 +558,19 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     NVTX_RANGE_POP();
     return -1;
   }
+  /* Resident contexts take their one upload of the random start block here,
+   * outside the timed loop. */
+  gpu_vstream_attach(vs, Y->entries, AY->entries, NS);
   if (commIsMaster(comm)) {
-    printf("ChebFD: matrix device-resident (managed, prefetched); search space "
-           "streamed from pinned host memory in %d-column sub-blocks\n",
-        nb);
-    printf("ChebFD: dense eigensolver = %s\n", denseEigenName());
+    if (gpu_vstream_is_resident(vs)) {
+      printf("ChebFD: matrix and search space device-resident; dense steps on "
+             "the device, host reads back ranks, eigenvalues and residuals only\n");
+    } else {
+      printf("ChebFD: matrix device-resident (managed, prefetched); search space "
+             "streamed from pinned host memory in %d-column sub-blocks\n",
+          nb);
+    }
+    printf("ChebFD: dense eigensolver = %s\n", gpuDenseEigenName());
   }
 #endif
 
@@ -641,7 +615,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     SECTION_TIMER_START(chebTimer, CHEBT_ORTHO);
     NVTX_RANGE_PUSH_C("ChebFD.ortho", NVTX_C_ORTHO);
 #if CHEB_GPU
-    int m = chebOrthoCholQR2(vs, Y->entries, NS, 1e-8, H, eval, evec, 2);
+    int m = chebOrthoCholQR2(vs, Y->entries, NS, 1e-8, 2);
 #else
     int m = orthoMGS(nr, Y->entries, NS, 1e-8);
 #endif
@@ -675,9 +649,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     NVTX_RANGE_PUSH_C("ChebFD.rr", NVTX_C_RR);
 #if CHEB_GPU
     AY->nc = m;
-    gpu_vstream_spmmv(vs, Y->entries, AY->entries, m);
-    gpu_vstream_gram(vs, Y->entries, AY->entries, m, H);
-    denseEigen(H, m, eval, evec);
+    gpu_vstream_rayleighRitz(vs, Y->entries, AY->entries, m);
 #else
     rayleighRitz(A, Y, AY, m, nr, H, eval, evec);
 #endif
@@ -686,19 +658,16 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     accountMatvec(A, m, 1, &rrFlops, &rrBytes); /* one A*Y pass */
     nRRPasses += 1;
 
-    /* In-interval Ritz pairs of this iteration. */
+#if !CHEB_GPU
+    /* In-interval Ritz pairs of this iteration (the GPU selects on the
+     * device, in the residual step below). */
     int nsel = 0;
     for (int k = 0; k < m; k++) {
       if (eval[k] >= lam_lo && eval[k] <= lam_hi) {
         sel[nsel++] = k;
       }
     }
-    if (param->verbose && commIsMaster(comm)) {
-      printf("  [dbg] eval range [%.4f, %.4f], %d Ritz values in interval\n",
-          eval[0],
-          eval[m - 1],
-          nsel);
-    }
+#endif
 
     // Alg. 3.1, Step 8 : convergence check.
     NT_found         = 0;
@@ -708,11 +677,12 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     double accThresh = sqrt(tol);
     SECTION_TIMER_START(chebTimer, CHEBT_RESID);
     NVTX_RANGE_PUSH_C("ChebFD.residual", NVTX_C_RESID);
-    /* Residuals of every in-interval pair: one streamed pass over Y / AY on
-     * the GPU, per-pair host kernels otherwise. */
+    /* Residuals of every in-interval pair: one pass over Y / AY on the GPU
+     * (selection included; eval, sel and res2 come back for the check
+     * below), per-pair host kernels otherwise. */
 #if CHEB_GPU
-    gpu_vstream_ritzResiduals(
-        vs, Y->entries, AY->entries, m, eval, evec, sel, nsel, res2);
+    int nsel = gpu_vstream_ritzResults(
+        vs, Y->entries, AY->entries, m, lam_lo, lam_hi, eval, sel, res2);
 #else
     for (int t = 0; t < nsel; t++) {
       computeRitzResidual(Y, AY, m, nr, eval[sel[t]], evec, sel[t], evk, avbuf);
@@ -720,6 +690,12 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
       res2[t]  = r * r;
     }
 #endif
+    if (param->verbose && commIsMaster(comm)) {
+      printf("  [dbg] eval range [%.4f, %.4f], %d Ritz values in interval\n",
+          eval[0],
+          eval[m - 1],
+          nsel);
+    }
     for (int t = 0; t < nsel; t++) {
       int k      = sel[t];
       double res = sqrt(res2[t]);
@@ -781,15 +757,16 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     gpu_vstream_stats(vs, &h2d, &d2h, &colPasses, &rowPasses);
     if (commIsMaster(comm)) {
       double gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
-      printf("  search-space streaming: %.2f GiB H2D, %.2f GiB D2H over %llu "
+      printf("  search-space %s: %.2f GiB H2D, %.2f GiB D2H over %llu "
              "column passes and %llu row-chunk passes\n",
+          gpu_vstream_is_resident(vs) ? "(device-resident)" : "streaming",
           (double)h2d * gib,
           (double)d2h * gib,
           colPasses,
           rowPasses);
     }
     gpu_vstream_free(vs);
-    denseEigenFree();
+    gpuDenseEigenFree();
   }
 #endif
 

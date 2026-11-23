@@ -84,6 +84,19 @@ typedef struct GpuVectorStream GpuVectorStream;
 GpuVectorStream *gpu_vstream_init(
     const Matrix *A, int NS, int nb, size_t chunkBytes, int verbose);
 
+/* As gpu_vstream_init; with residency != 0, Y / AY are kept in device memory
+ * when they fit (see gpu_vstream_is_resident), else streamed as above. */
+GpuVectorStream *gpu_vstream_create(
+    const Matrix *A, int NS, int nb, size_t chunkBytes, int verbose, int residency);
+
+int gpu_vstream_is_resident(const GpuVectorStream *s);
+
+/* Registers the host blocks Yh / AYh (vecRows x NS, pinned) as the search
+ * space. Resident contexts upload Yh's first nc columns once; afterwards
+ * every entry point given Yh / AYh works on the device copies, which are
+ * never written back. */
+void gpu_vstream_attach(GpuVectorStream *s, const V_ELE *Yh, const V_ELE *AYh, int nc);
+
 void gpu_vstream_free(GpuVectorStream *s);
 
 /* Y (vecRows x nc, row-major, pinned) <- p(A) Y: the full Chebyshev
@@ -119,6 +132,31 @@ void gpu_vstream_ritzResiduals(GpuVectorStream *s,
     const V_ELE *evec,
     const int *sel,
     int nsel,
+    double *res2);
+
+/* Device-side ChebFD steps: the dense m x m work (Gram matrices, dense
+ * eigensolves, rank drop, Loewdin scaling, Ritz selection) stays on the
+ * device; only the values named below come back to the host. */
+
+/* Rank-revealing Cholesky-QR in Loewdin form, `passes` times: Y (nc
+ * columns) <- orthonormal basis of its span, dropping directions with
+ * sqrt(lambda(Y^H Y)) < tol. Returns the new column count m. */
+int gpu_vstream_orthoCholQR2(GpuVectorStream *s, V_ELE *Yh, int nc, double tol, int passes);
+
+/* AY = A Y, H = Y^H A Y and its eigenpairs, all kept on the device. */
+void gpu_vstream_rayleighRitz(GpuVectorStream *s, const V_ELE *Yh, V_ELE *AYh, int m);
+
+/* After gpu_vstream_rayleighRitz: selects the Ritz pairs with eigenvalue in
+ * [lo, hi] and their squared residuals. Returns nsel; copies eval[0:m]
+ * (ascending), sel[0:nsel] and res2[0:nsel] to the host. */
+int gpu_vstream_ritzResults(GpuVectorStream *s,
+    const V_ELE *Yh,
+    const V_ELE *AYh,
+    int m,
+    double lo,
+    double hi,
+    double *eval,
+    int *sel,
     double *res2);
 
 void gpu_vstream_stats(const GpuVectorStream *s,

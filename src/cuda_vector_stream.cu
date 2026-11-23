@@ -10,6 +10,13 @@
  * double-buffered on copyStream against computeStream. See
  * cuda_vector_stream.h for the layout and cuda_kernels.h for the C API.
  *
+ * When Y / AY fit in device memory (gpu_vstream_create with residency on)
+ * they live on the device instead: row passes then read them in place and
+ * column passes stage through device-to-device copies, with no host-link
+ * traffic inside the solve. The dense m x m steps (Gram, eigensolve, rank
+ * drop, Loewdin scaling, Ritz selection) run on the device in both modes;
+ * the host only reads back the new rank, the eigenvalues and the residuals.
+ *
  * Every entry point looks synchronous to its caller (both streams drained
  * on return) so the host-side section timers keep their meaning.
  */
@@ -19,6 +26,7 @@
 #include "cuda_dense_kernels.cuh"
 #include "cuda_kernels.h"
 #include "cuda_vector_stream.h"
+#include "denseEigen.h"
 #include "gpu_backend.h"
 #include "nvtx_marker.h"
 
@@ -180,6 +188,48 @@ __global__ void kernel_vs_ritz_accum(
   }
 }
 
+/* *cnt = length of the leading run of eval[j] < thresh (eval ascending):
+ * the directions the rank-revealing Cholesky-QR drops. */
+__global__ void kernel_vs_count_dropped(int m, const double *eval, double thresh, int *cnt)
+{
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    int j = 0;
+    while (j < m && eval[j] < thresh) {
+      j++;
+    }
+    *cnt = j;
+  }
+}
+
+/* Loewdin update matrix B (m x mOut row-major) from the conjugated-rows
+ * eigenvectors V (V[k*m + i] = conj(v_k[i])):
+ *   B[i, c] = v_{j0+c}[i] / sqrt(eval[j0+c]). */
+__global__ void kernel_vs_loewdin(
+    int m, int j0, int mOut, const V_ELE *V, const double *eval, V_ELE *B)
+{
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = blockIdx.y * blockDim.y + threadIdx.y;
+  if (c < mOut && i < m) {
+    double inv = rsqrt(eval[j0 + c]);
+    B[(size_t)i * mOut + c] = VCONJ(V[(size_t)(j0 + c) * m + i]) * VCONST(inv, 0);
+  }
+}
+
+/* sel[0:*cnt] = { k : lo <= eval[k] <= hi } in ascending k. m is at most a
+ * few thousand, so one thread keeps the order without a scan. */
+__global__ void kernel_vs_select(int m, const double *eval, double lo, double hi, int *sel, int *cnt)
+{
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    int n = 0;
+    for (int k = 0; k < m; k++) {
+      if (eval[k] >= lo && eval[k] <= hi) {
+        sel[n++] = k;
+      }
+    }
+    *cnt = n;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Context                                                           */
 /* ------------------------------------------------------------------ */
@@ -192,8 +242,8 @@ static void ensurePartial(GpuVectorStream *s, size_t elems)
   gpuGrowBuffer((void **)&s->partial, &s->partialCap, elems, sizeof(V_ELE));
 }
 
-extern "C" GpuVectorStream *gpu_vstream_init(
-    const Matrix *A, int NS, int nb, size_t chunkBytes, int verbose)
+extern "C" GpuVectorStream *gpu_vstream_create(
+    const Matrix *A, int NS, int nb, size_t chunkBytes, int verbose, int residency)
 {
   if (A == NULL || NS < 1) {
     return NULL;
@@ -256,11 +306,32 @@ extern "C" GpuVectorStream *gpu_vstream_init(
   GPU_CHECK_CALL(gpuMalloc((void **)&s->eval, (size_t)NS * sizeof(double)));
   GPU_CHECK_CALL(gpuMalloc((void **)&s->sel, (size_t)NS * sizeof(int)));
   GPU_CHECK_CALL(gpuMalloc((void **)&s->res2, (size_t)NS * sizeof(double)));
+  GPU_CHECK_CALL(gpuMalloc((void **)&s->cnt, sizeof(int)));
   ensurePartial(s, (size_t)gramSubs(NS) * nn);
   GPU_CHECK_CALL(gpuDeviceSynchronize());
 
+  /* Device-resident Y / AY when both fit next to the scratch above (and the
+   * already-prefetched matrix) with 5 % of the device left as headroom.
+   * Zeroed so the SCS padding rows start (and, as every pass is row-local,
+   * stay) zero. */
+  size_t blockB = (size_t)s->vecRows * (size_t)NS * sizeof(V_ELE);
+  if (residency) {
+    size_t fr = 0, tot = 0;
+    GPU_CHECK_CALL(GCXX_RUNTIME_BACKEND(MemGetInfo)(&fr, &tot));
+    if (2 * blockB + tot / 20 <= fr) {
+      GPU_CHECK_CALL(gpuMalloc((void **)&s->Yd, blockB));
+      GPU_CHECK_CALL(gpuMalloc((void **)&s->AYd, blockB));
+      GPU_CHECK_CALL(gpuMemset(s->Yd, 0, blockB));
+      GPU_CHECK_CALL(gpuMemset(s->AYd, 0, blockB));
+      s->resident = 1;
+    }
+  }
+
   double mib = 1.0 / (1024.0 * 1024.0);
   if (verbose) {
+    printf("Search space: %s (2 x %.1f MiB)\n",
+        s->resident ? "device-resident" : "streamed from pinned host memory",
+        (double)blockB * mib);
     printf("Search-space streaming: %d columns/sub-block (%d sub-blocks at NS=%d), "
            "%u rows/chunk; device scratch %.1f MiB sub-blocks + %.1f MiB chunks\n",
         nb,
@@ -305,6 +376,51 @@ extern "C" GpuVectorStream *gpu_vstream_init(
   return s;
 }
 
+extern "C" GpuVectorStream *gpu_vstream_init(
+    const Matrix *A, int NS, int nb, size_t chunkBytes, int verbose)
+{
+  return gpu_vstream_create(A, NS, nb, chunkBytes, verbose, 0);
+}
+
+extern "C" int gpu_vstream_is_resident(const GpuVectorStream *s)
+{
+  return s->resident;
+}
+
+/* Host block -> the buffer that holds it: Yd / AYd for the attached host
+ * blocks of a resident context, the pointer itself otherwise. */
+static const V_ELE *resolve(const GpuVectorStream *s, const V_ELE *p)
+{
+  if (s->resident && p != NULL) {
+    if (p == s->Yh) {
+      return s->Yd;
+    }
+    if (p == s->AYh) {
+      return s->AYd;
+    }
+  }
+  return p;
+}
+
+static int onDevice(const GpuVectorStream *s, const V_ELE *p)
+{
+  return p != NULL && (p == s->Yd || p == s->AYd);
+}
+
+extern "C" void gpu_vstream_attach(GpuVectorStream *s, const V_ELE *Yh, const V_ELE *AYh, int nc)
+{
+  s->Yh  = Yh;
+  s->AYh = AYh;
+  if (s->resident) {
+    NVTX_RANGE_PUSH_C("gpu.vstream.attach", NVTX_C_STREAM);
+    GPU_CHECK_CALL(gpuMemcpy(s->Yd,
+        Yh,
+        (size_t)s->vecRows * (size_t)nc * sizeof(V_ELE),
+        gpuMemcpyHostToDevice));
+    NVTX_RANGE_POP();
+  }
+}
+
 extern "C" void gpu_vstream_free(GpuVectorStream *s)
 {
   if (s == NULL) {
@@ -330,6 +446,11 @@ extern "C" void gpu_vstream_free(GpuVectorStream *s)
   GPU_CHECK_CALL(gpuFree(s->eval));
   GPU_CHECK_CALL(gpuFree(s->sel));
   GPU_CHECK_CALL(gpuFree(s->res2));
+  GPU_CHECK_CALL(gpuFree(s->cnt));
+  if (s->Yd != NULL) {
+    GPU_CHECK_CALL(gpuFree(s->Yd));
+    GPU_CHECK_CALL(gpuFree(s->AYd));
+  }
   GPU_CHECK_CALL(gpuStreamDestroy(s->computeStream));
   GPU_CHECK_CALL(gpuStreamDestroy(s->copyStream));
   free(s);
@@ -376,9 +497,11 @@ static void drainColBlock(
       (size_t)nb * sizeof(V_ELE),
       bytes,
       (size_t)s->vecRows,
-      gpuMemcpyDeviceToHost,
+      gpuMemcpyDefault,
       s->copyStream));
-  s->d2hBytes += bytes * (size_t)s->vecRows;
+  if (!onDevice(s, outH)) {
+    s->d2hBytes += bytes * (size_t)s->vecRows;
+  }
 }
 
 static void colBlockPipeline(GpuVectorStream *s,
@@ -412,9 +535,11 @@ static void colBlockPipeline(GpuVectorStream *s,
         hostPitch,
         wB,
         (size_t)s->vecRows,
-        gpuMemcpyHostToDevice,
+        gpuMemcpyDefault,
         s->copyStream));
-    s->h2dBytes += wB * (size_t)s->vecRows;
+    if (!onDevice(s, inH)) {
+      s->h2dBytes += wB * (size_t)s->vecRows;
+    }
     GPU_CHECK_CALL(gpuEventRecord(s->copyDone[k], s->copyStream));
 
     GPU_CHECK_CALL(gpuStreamWaitEvent(s->computeStream, s->copyDone[k], 0));
@@ -543,7 +668,8 @@ extern "C" void gpu_vstream_filter(GpuVectorStream *s,
   c.beta  = VCONST(beta, 0);
   c.gc    = gc;
   c.Np    = Np;
-  colBlockPipeline(s, Yh, (CG_UINT)nc, Yh, s->X, filterSubBlock, &c);
+  V_ELE *Y = (V_ELE *)resolve(s, Yh);
+  colBlockPipeline(s, Y, (CG_UINT)nc, Y, s->X, filterSubBlock, &c);
   NVTX_RANGE_POP();
 }
 
@@ -560,7 +686,8 @@ extern "C" void gpu_vstream_spmmv(GpuVectorStream *s, const V_ELE *Yh, V_ELE *AY
 {
   NVTX_RANGE_PUSH_C("gpu.vstream.spmmv", NVTX_C_MATVEC);
   V_ELE *out[GPU_VSTREAM_NSLOT] = { s->U, s->W };
-  colBlockPipeline(s, Yh, (CG_UINT)nc, AYh, out, spmmvSubBlock, out);
+  colBlockPipeline(
+      s, resolve(s, Yh), (CG_UINT)nc, (V_ELE *)resolve(s, AYh), out, spmmvSubBlock, out);
   NVTX_RANGE_POP();
 }
 
@@ -568,9 +695,11 @@ extern "C" void gpu_vstream_spmmv(GpuVectorStream *s, const V_ELE *Yh, V_ELE *AY
 /*  Row-chunk pipeline                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Compute callback: slot k holds rows [r0, r0+rows) of A (and B if given)
- * in rA[k] / rB[k] with leading dimension ld; results for write-back go
- * to rO[k] with leading dimension ldOut. */
+/* Compute callback: rows [r0, r0+rows) of A (and B if given) are at
+ * cA[k] / cB[k] with leading dimension ld; results go to cO[k] with
+ * leading dimension ldOut. Device-resident operands are used in place
+ * (cA = A + r0*ld, cO = out + r0*ldOut); host operands are staged through
+ * rA / rB / rO. */
 typedef void (*RowChunkFn)(
     GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void *ctx);
 
@@ -601,6 +730,10 @@ static void rowChunkPipeline(GpuVectorStream *s,
   const CG_UINT total = s->vecRows;
   const CG_UINT cr    = s->chunkRows;
   const int nChunks   = (int)((total + cr - 1) / cr);
+  const int devA      = onDevice(s, Ah);
+  const int devB      = onDevice(s, Bh);
+  const int devOut    = onDevice(s, outH);
+  const int stageOut  = outH != NULL && !devOut;
 
   for (int i = 0; i < nChunks; i++) {
     int k        = i % GPU_VSTREAM_NSLOT;
@@ -608,18 +741,30 @@ static void rowChunkPipeline(GpuVectorStream *s,
     CG_UINT rows = MIN(cr, total - r0);
 
     GPU_CHECK_CALL(gpuStreamWaitEvent(s->copyStream, s->computeDone[k], 0));
-    if (outH != NULL && i >= GPU_VSTREAM_NSLOT) {
+    if (stageOut && i >= GPU_VSTREAM_NSLOT) {
       drainRowChunk(s, i - GPU_VSTREAM_NSLOT, outH, ldOut);
     }
     size_t inBytes = (size_t)rows * (size_t)ld * sizeof(V_ELE);
-    GPU_CHECK_CALL(gpuMemcpyAsync(
-        s->rA[k], Ah + (size_t)r0 * ld, inBytes, gpuMemcpyHostToDevice, s->copyStream));
-    s->h2dBytes += inBytes;
-    if (Bh != NULL) {
+    if (devA) {
+      s->cA[k] = Ah + (size_t)r0 * ld;
+    } else {
       GPU_CHECK_CALL(gpuMemcpyAsync(
-          s->rB[k], Bh + (size_t)r0 * ld, inBytes, gpuMemcpyHostToDevice, s->copyStream));
+          s->rA[k], Ah + (size_t)r0 * ld, inBytes, gpuMemcpyHostToDevice, s->copyStream));
       s->h2dBytes += inBytes;
+      s->cA[k] = s->rA[k];
     }
+    s->cB[k] = NULL;
+    if (Bh != NULL) {
+      if (devB) {
+        s->cB[k] = Bh + (size_t)r0 * ld;
+      } else {
+        GPU_CHECK_CALL(gpuMemcpyAsync(
+            s->rB[k], Bh + (size_t)r0 * ld, inBytes, gpuMemcpyHostToDevice, s->copyStream));
+        s->h2dBytes += inBytes;
+        s->cB[k] = s->rB[k];
+      }
+    }
+    s->cO[k] = devOut ? outH + (size_t)r0 * ldOut : s->rO[k];
     GPU_CHECK_CALL(gpuEventRecord(s->copyDone[k], s->copyStream));
 
     GPU_CHECK_CALL(gpuStreamWaitEvent(s->computeStream, s->copyDone[k], 0));
@@ -627,7 +772,7 @@ static void rowChunkPipeline(GpuVectorStream *s,
     GPU_CHECK_CALL(gpuEventRecord(s->computeDone[k], s->computeStream));
   }
 
-  if (outH != NULL) {
+  if (stageOut) {
     int first = MAX(nChunks - GPU_VSTREAM_NSLOT, 0);
     for (int i = first; i < nChunks; i++) {
       drainRowChunk(s, i, outH, ldOut);
@@ -648,10 +793,10 @@ static void gramChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
 {
   (void)r0;
   const GramCtx *c = (const GramCtx *)vctx;
-  const V_ELE *Bp  = c->useB ? s->rB[k] : s->rA[k];
+  const V_ELE *Bp  = c->useB ? s->cB[k] : s->cA[k];
   launchGram(rows,
       c->m,
-      s->rA[k],
+      s->cA[k],
       (CG_UINT)c->m,
       Bp,
       (CG_UINT)c->m,
@@ -661,8 +806,8 @@ static void gramChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
       s->computeStream);
 }
 
-extern "C" void gpu_vstream_gram(
-    GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int m, V_ELE *Gh)
+/* s->G = A^H B (B == A or NULL: A^H A), left on the device. */
+static void gramDevice(GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int m)
 {
   NVTX_RANGE_PUSH_C("gpu.vstream.gram", NVTX_C_RR);
   size_t mm = (size_t)m * (size_t)m;
@@ -671,9 +816,23 @@ extern "C" void gpu_vstream_gram(
   GramCtx c;
   c.m    = m;
   c.useB = (Bh != NULL && Bh != Ah);
-  rowChunkPipeline(s, Ah, c.useB ? Bh : NULL, (CG_UINT)m, NULL, 0, gramChunk, &c);
-  GPU_CHECK_CALL(gpuMemcpy(Gh, s->G, mm * sizeof(V_ELE), gpuMemcpyDeviceToHost));
+  rowChunkPipeline(s,
+      resolve(s, Ah),
+      c.useB ? resolve(s, Bh) : NULL,
+      (CG_UINT)m,
+      NULL,
+      0,
+      gramChunk,
+      &c);
   NVTX_RANGE_POP();
+}
+
+extern "C" void gpu_vstream_gram(
+    GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int m, V_ELE *Gh)
+{
+  gramDevice(s, Ah, Bh, m);
+  GPU_CHECK_CALL(gpuMemcpy(
+      Gh, s->G, (size_t)m * (size_t)m * sizeof(V_ELE), gpuMemcpyDeviceToHost));
 }
 
 /* --- block update: Y (stride m) <- Y B (m x mOut), written at stride mOut */
@@ -687,26 +846,43 @@ static void updateChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, voi
   const UpdCtx *c = (const UpdCtx *)vctx;
   dim3 grid((rows + UPD_ROWS - 1) / UPD_ROWS, (c->mOut + UPD_COLS - 1) / UPD_COLS);
   kernel_vs_block_update<<<grid, dim3(UPD_COLS, UPD_ROWS), 0, s->computeStream>>>(
-      rows, c->m, s->rA[k], (CG_UINT)c->m, s->B, c->mOut, s->rO[k]);
+      rows, c->m, s->cA[k], (CG_UINT)c->m, s->B, c->mOut, s->cO[k]);
   GPU_CHECK_LAUNCH();
+}
+
+/* Y (stride m) <- Y s->B (B already on the device), at stride mOut. */
+static void updateDevice(GpuVectorStream *s, V_ELE *Yh, int m, int mOut)
+{
+  NVTX_RANGE_PUSH_C("gpu.vstream.update", NVTX_C_ORTHO);
+  UpdCtx c;
+  c.m    = m;
+  c.mOut = mOut;
+  V_ELE *Y = (V_ELE *)resolve(s, Yh);
+  if (s->resident && Y == s->Yd) {
+    /* In place on the device would race (a row's outputs overwrite inputs
+     * other threads still read), so write into AYd -- scratch until the
+     * next A*Y -- and swap the two buffers. */
+    rowChunkPipeline(s, s->Yd, NULL, (CG_UINT)m, s->AYd, (CG_UINT)mOut, updateChunk, &c);
+    V_ELE *t = s->Yd;
+    s->Yd    = s->AYd;
+    s->AYd   = t;
+  } else {
+    /* Streamed, in place: chunk i is fully on the device before its rows
+     * are overwritten, and the write region [r0*mOut, r1*mOut) never reaches
+     * the unread rows >= r1 since mOut <= m. Chunks are issued in ascending
+     * row order on one copy stream, which keeps that argument valid with
+     * the NSLOT-deep prefetch. */
+    rowChunkPipeline(s, Y, NULL, (CG_UINT)m, Y, (CG_UINT)mOut, updateChunk, &c);
+  }
+  NVTX_RANGE_POP();
 }
 
 extern "C" void gpu_vstream_update(
     GpuVectorStream *s, V_ELE *Yh, int m, const V_ELE *Bh, int mOut)
 {
-  NVTX_RANGE_PUSH_C("gpu.vstream.update", NVTX_C_ORTHO);
   GPU_CHECK_CALL(gpuMemcpy(
       s->B, Bh, (size_t)m * (size_t)mOut * sizeof(V_ELE), gpuMemcpyHostToDevice));
-  UpdCtx c;
-  c.m    = m;
-  c.mOut = mOut;
-  /* In place: chunk i is fully on the device before its rows are
-   * overwritten, and the write region [r0*mOut, r1*mOut) never reaches the
-   * unread rows >= r1 since mOut <= m. Chunks are issued in ascending row
-   * order on one copy stream, which keeps that argument valid with the
-   * NSLOT-deep prefetch. */
-  rowChunkPipeline(s, Yh, NULL, (CG_UINT)m, Yh, (CG_UINT)mOut, updateChunk, &c);
-  NVTX_RANGE_POP();
+  updateDevice(s, Yh, m, mOut);
 }
 
 /* --- Ritz residual norms for the selected pairs ---------------------- */
@@ -721,11 +897,29 @@ static void ritzChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
   CG_UINT nBlocks = (rows + RES_ROWS - 1) / RES_ROWS;
   dim3 grid(nBlocks, (c->nsel + RES_COLS - 1) / RES_COLS);
   kernel_vs_ritz_chunk<<<grid, dim3(RES_COLS, RES_ROWS), 0, s->computeStream>>>(
-      rows, c->m, s->rA[k], s->rB[k], s->B, s->eval, s->sel, c->nsel, s->partial);
+      rows, c->m, s->cA[k], s->cB[k], s->B, s->eval, s->sel, c->nsel, s->partial);
   GPU_CHECK_LAUNCH();
   kernel_vs_ritz_accum<<<c->nsel, LIN_THREADS, 0, s->computeStream>>>(
       c->nsel, nBlocks, s->partial, s->res2);
   GPU_CHECK_LAUNCH();
+}
+
+/* s->res2[t] = residual^2 of pair s->sel[t], t < nsel, from s->B (evec,
+ * row-major) and s->eval, all already on the device. */
+static void residualsDevice(
+    GpuVectorStream *s, const V_ELE *Yh, const V_ELE *AYh, int m, int nsel)
+{
+  NVTX_RANGE_PUSH_C("gpu.vstream.ritzResiduals", NVTX_C_RESID);
+  /* Sized for the largest chunk so no reallocation happens mid-pipeline. */
+  CG_UINT maxBlocks = (s->chunkRows + RES_ROWS - 1) / RES_ROWS;
+  ensurePartial(s, (size_t)maxBlocks * (size_t)nsel);
+  GPU_CHECK_CALL(gpuMemsetAsync(s->res2, 0, (size_t)nsel * sizeof(double), s->computeStream));
+  ResCtx c;
+  c.m    = m;
+  c.nsel = nsel;
+  rowChunkPipeline(
+      s, resolve(s, Yh), resolve(s, AYh), (CG_UINT)m, NULL, 0, ritzChunk, &c);
+  NVTX_RANGE_POP();
 }
 
 extern "C" void gpu_vstream_ritzResiduals(GpuVectorStream *s,
@@ -741,24 +935,102 @@ extern "C" void gpu_vstream_ritzResiduals(GpuVectorStream *s,
   if (nsel < 1) {
     return;
   }
-  NVTX_RANGE_PUSH_C("gpu.vstream.ritzResiduals", NVTX_C_RESID);
-  /* Sized for the largest chunk so no reallocation happens mid-pipeline. */
-  CG_UINT maxBlocks = (s->chunkRows + RES_ROWS - 1) / RES_ROWS;
-  ensurePartial(s, (size_t)maxBlocks * (size_t)nsel);
   GPU_CHECK_CALL(gpuMemcpy(
       s->B, evec, (size_t)m * (size_t)m * sizeof(V_ELE), gpuMemcpyHostToDevice));
   GPU_CHECK_CALL(
       gpuMemcpy(s->eval, eval, (size_t)m * sizeof(double), gpuMemcpyHostToDevice));
   GPU_CHECK_CALL(
       gpuMemcpy(s->sel, sel, (size_t)nsel * sizeof(int), gpuMemcpyHostToDevice));
-  GPU_CHECK_CALL(gpuMemset(s->res2, 0, (size_t)nsel * sizeof(double)));
-  ResCtx c;
-  c.m    = m;
-  c.nsel = nsel;
-  rowChunkPipeline(s, Yh, AYh, (CG_UINT)m, NULL, 0, ritzChunk, &c);
+  residualsDevice(s, Yh, AYh, m, nsel);
   GPU_CHECK_CALL(
       gpuMemcpy(res2, s->res2, (size_t)nsel * sizeof(double), gpuMemcpyDeviceToHost));
+}
+
+/* ------------------------------------------------------------------ */
+/*  Device-side ChebFD steps                                           */
+/* ------------------------------------------------------------------ */
+
+/* Synchronous read of the device scalar s->cnt. */
+static int readCount(GpuVectorStream *s)
+{
+  int n = 0;
+  GPU_CHECK_CALL(gpuMemcpyAsync(&n, s->cnt, sizeof(int), gpuMemcpyDeviceToHost, s->computeStream));
+  GPU_CHECK_CALL(gpuStreamSynchronize(s->computeStream));
+  return n;
+}
+
+extern "C" int gpu_vstream_orthoCholQR2(
+    GpuVectorStream *s, V_ELE *Yh, int nc, double tol, int passes)
+{
+  NVTX_RANGE_PUSH_C("gpu.vstream.cholQR2", NVTX_C_ORTHO);
+  int m = nc;
+  for (int pass = 0; pass < passes && m > 0; pass++) {
+    gramDevice(s, Yh, NULL, m);
+    gpuDenseEigenDevice(s->G, m, s->eval, s->computeStream);
+    /* Ascending eigenvalues: the dependent directions sqrt(lambda) < tol
+     * (lambda < tol^2, negatives included) are a leading prefix. The new
+     * rank sizes every following launch, so it is read back. */
+    kernel_vs_count_dropped<<<1, 1, 0, s->computeStream>>>(m, s->eval, tol * tol, s->cnt);
+    GPU_CHECK_LAUNCH();
+    int j0 = readCount(s);
+    gpuDenseEigenCheck();
+    int mNew = m - j0;
+    if (mNew == 0) {
+      m = 0;
+      break;
+    }
+    dim3 tb(32, 8);
+    dim3 grid((mNew + 31) / 32, (m + 7) / 8);
+    kernel_vs_loewdin<<<grid, tb, 0, s->computeStream>>>(m, j0, mNew, s->G, s->eval, s->B);
+    GPU_CHECK_LAUNCH();
+    updateDevice(s, Yh, m, mNew);
+    m = mNew;
+  }
   NVTX_RANGE_POP();
+  return m;
+}
+
+extern "C" void gpu_vstream_rayleighRitz(GpuVectorStream *s, const V_ELE *Yh, V_ELE *AYh, int m)
+{
+  gpu_vstream_spmmv(s, Yh, AYh, m);
+  gramDevice(s, Yh, AYh, m);
+  NVTX_RANGE_PUSH_C("gpu.vstream.ritzEigen", NVTX_C_RR);
+  gpuDenseEigenDevice(s->G, m, s->eval, s->computeStream);
+  launchEigRowsToEvec(m, s->G, s->B, s->computeStream); /* evec for the residuals */
+  GPU_CHECK_CALL(gpuStreamSynchronize(s->computeStream));
+  NVTX_RANGE_POP();
+}
+
+extern "C" int gpu_vstream_ritzResults(GpuVectorStream *s,
+    const V_ELE *Yh,
+    const V_ELE *AYh,
+    int m,
+    double lo,
+    double hi,
+    double *eval,
+    int *sel,
+    double *res2)
+{
+  NVTX_RANGE_PUSH_C("gpu.vstream.ritzResults", NVTX_C_RESID);
+  kernel_vs_select<<<1, 1, 0, s->computeStream>>>(m, s->eval, lo, hi, s->sel, s->cnt);
+  GPU_CHECK_LAUNCH();
+  int nsel = readCount(s);
+  gpuDenseEigenCheck();
+  if (nsel > 0) {
+    residualsDevice(s, Yh, AYh, m, nsel);
+    GPU_CHECK_CALL(gpuMemcpyAsync(
+        sel, s->sel, (size_t)nsel * sizeof(int), gpuMemcpyDeviceToHost, s->computeStream));
+    GPU_CHECK_CALL(gpuMemcpyAsync(res2,
+        s->res2,
+        (size_t)nsel * sizeof(double),
+        gpuMemcpyDeviceToHost,
+        s->computeStream));
+  }
+  GPU_CHECK_CALL(gpuMemcpyAsync(
+      eval, s->eval, (size_t)m * sizeof(double), gpuMemcpyDeviceToHost, s->computeStream));
+  GPU_CHECK_CALL(gpuStreamSynchronize(s->computeStream));
+  NVTX_RANGE_POP();
+  return nsel;
 }
 
 /* ------------------------------------------------------------------ */

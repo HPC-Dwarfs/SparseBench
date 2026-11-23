@@ -4,132 +4,175 @@
  * license that can be found in the LICENSE file. */
 
 /*
- * cuSOLVER replacement for jacobiEigen on the ChebFD GPU path (built only
- * with CHEB_EIGEN=CUSOLVER). Host in / host out so it drops into both call
- * sites unchanged: the m x m Gram matrix of chebOrthoCholQR2 and the
- * Rayleigh-Ritz matrix H.
+ * Dense Hermitian eigensolver for the ChebFD GPU path (see denseEigen.h):
+ * the m x m Gram matrix of the Cholesky-QR orthogonalization and the
+ * Rayleigh-Ritz matrix, both already on the device.
  *
- * Layout: a is row-major Hermitian. Read column-major it is A^T = conj(A),
- * which has the same eigenvalues and eigenvectors conj(v). syevd returns
- * them column-major, Vc[i + k*n] = conj(v_k[i]); the row-major evec wants
- * evec[i*n + k] = v_k[i] = conj(Vc[k*n + i]): one transpose-conjugate
- * kernel on the device. For real types the conjugate is a no-op.
+ * Layout: the input is row-major Hermitian. Read column-major it is
+ * A^T = conj(A), with the same eigenvalues and eigenvectors conj(v). syevd
+ * returns those column-major, which read row-major is dA[k*n + i] =
+ * conj(v_k[i]): row k is the conjugated k-th eigenvector. The consumers
+ * (Loewdin scaling, evec transpose) read that layout directly, so the
+ * cuSOLVER path needs no reshuffle; the Jacobi fallback writes the same.
  */
-#if defined(CHEB_EIGEN_CUSOLVER) && defined(RUNTIME_BACKEND_IS_CUDA)
-
-#include <cuda_runtime.h>
-#include <cusolverDn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "denseEigen.h"
+#include "denseJacobi.h"
 #include "gpu_backend.h"
 #include "nvtx_marker.h"
 
-#if defined(USE_COMPLEX)
-#if PRECISION == 1
-#define EIG_TYPE_A CUDA_C_32F
-#define EIG_TYPE_W CUDA_R_32F
-typedef float eigW_t;
+#if defined(CHEB_EIGEN_CUSOLVER) && defined(RUNTIME_BACKEND_IS_CUDA)
+#define EIG_HAVE_CUSOLVER 1
+#include <cusolverDn.h>
 #else
-#define EIG_TYPE_A CUDA_C_64F
-#define EIG_TYPE_W CUDA_R_64F
-typedef double eigW_t;
-#endif
-__device__ __forceinline__ V_ELE eigConj(V_ELE x) { return thrust::conj(x); }
-#else
-#if PRECISION == 1
-#define EIG_TYPE_A CUDA_R_32F
-#define EIG_TYPE_W CUDA_R_32F
-typedef float eigW_t;
-#else
-#define EIG_TYPE_A CUDA_R_64F
-#define EIG_TYPE_W CUDA_R_64F
-typedef double eigW_t;
-#endif
-__device__ __forceinline__ V_ELE eigConj(V_ELE x) { return x; }
+#define EIG_HAVE_CUSOLVER 0
 #endif
 
-#define CUSOLVER_CHECK(call)                                                   \
-  do {                                                                         \
-    cusolverStatus_t st_ = (call);                                             \
-    if (st_ != CUSOLVER_STATUS_SUCCESS) {                                      \
-      fprintf(stderr, "cuSOLVER error %d at %s:%d\n", (int)st_, __FILE__, __LINE__); \
-      exit(EXIT_FAILURE);                                                      \
-    }                                                                          \
-  } while (0)
+#define EIG_TILE 32
+#define EIG_TILE_ROWS 8
 
-/* Persistent state, grown on demand: the solver is called twice per ChebFD
- * iteration with m <= NS, so after the first call nothing is reallocated. */
-static cusolverDnHandle_t g_handle = NULL;
-static cusolverDnParams_t g_params = NULL;
-static cudaStream_t g_stream       = NULL;
-static int g_cap                   = 0;    /* n the matrix buffers hold */
-static V_ELE *g_dA                 = NULL; /* n x n, eigenvectors on exit */
-static V_ELE *g_dV                 = NULL; /* n x n, row-major evec */
-static eigW_t *g_dW                = NULL; /* n eigenvalues */
-static eigW_t *g_hW                = NULL; /* pinned host copy */
-static int *g_dInfo                = NULL;
-static void *g_dWork               = NULL;
-static size_t g_dWorkCap           = 0;
-static void *g_hWork               = NULL;
-static size_t g_hWorkCap           = 0;
-
-__global__ void kernel_transpose_conj(int n, const V_ELE *__restrict__ in, V_ELE *__restrict__ out)
+/* out[i*n + k] = conj(in[k*n + i]): conjugated rows -> row-major evec. */
+__global__ void kernel_eig_rows_to_evec(int n, const V_ELE *__restrict__ in, V_ELE *__restrict__ out)
 {
-  __shared__ V_ELE tile[32][33];
-  int x = blockIdx.x * 32 + threadIdx.x;
-  int y = blockIdx.y * 32 + threadIdx.y;
-  for (int j = 0; j < 32; j += 8) {
+  __shared__ V_ELE tile[EIG_TILE][EIG_TILE + 1];
+  int x = blockIdx.x * EIG_TILE + threadIdx.x;
+  int y = blockIdx.y * EIG_TILE + threadIdx.y;
+  for (int j = 0; j < EIG_TILE; j += EIG_TILE_ROWS) {
     if (x < n && y + j < n) {
       tile[threadIdx.y + j][threadIdx.x] = in[(size_t)(y + j) * n + x];
     }
   }
   __syncthreads();
-  x = blockIdx.y * 32 + threadIdx.x;
-  y = blockIdx.x * 32 + threadIdx.y;
-  for (int j = 0; j < 32; j += 8) {
+  x = blockIdx.y * EIG_TILE + threadIdx.x;
+  y = blockIdx.x * EIG_TILE + threadIdx.y;
+  for (int j = 0; j < EIG_TILE; j += EIG_TILE_ROWS) {
     if (x < n && y + j < n) {
-      out[(size_t)(y + j) * n + x] = eigConj(tile[threadIdx.x][threadIdx.y + j]);
+      out[(size_t)(y + j) * n + x] = VCONJ(tile[threadIdx.x][threadIdx.y + j]);
     }
   }
 }
 
-static void ensureCapacity(int n)
+void launchEigRowsToEvec(int n, const V_ELE *in, V_ELE *out, gpuStream_t stream)
+{
+  dim3 tb(EIG_TILE, EIG_TILE_ROWS);
+  dim3 grid((n + EIG_TILE - 1) / EIG_TILE, (n + EIG_TILE - 1) / EIG_TILE);
+  kernel_eig_rows_to_evec<<<grid, tb, 0, stream>>>(n, in, out);
+  GPU_CHECK_LAUNCH();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Backend selection                                                  */
+/* ------------------------------------------------------------------ */
+
+static int g_backend = -1; /* 0 jacobi, 1 cusolver; resolved once */
+
+static int useCusolver(void)
+{
+  if (g_backend < 0) {
+    const char *e = getenv("SPARSEBENCH_EIGEN");
+    g_backend     = EIG_HAVE_CUSOLVER && !(e != NULL && strcmp(e, "jacobi") == 0);
+  }
+  return g_backend;
+}
+
+extern "C" const char *gpuDenseEigenName(void)
+{
+  return useCusolver() ? "cusolver" : "jacobi";
+}
+
+/* ------------------------------------------------------------------ */
+/*  cuSOLVER backend                                                   */
+/* ------------------------------------------------------------------ */
+#if EIG_HAVE_CUSOLVER
+
+#if defined(USE_COMPLEX)
+#if PRECISION == 1
+#define EIG_TYPE_A CUDA_C_32F
+#else
+#define EIG_TYPE_A CUDA_C_64F
+#endif
+#else
+#if PRECISION == 1
+#define EIG_TYPE_A CUDA_R_32F
+#else
+#define EIG_TYPE_A CUDA_R_64F
+#endif
+#endif
+#if PRECISION == 1
+#define EIG_TYPE_W CUDA_R_32F
+typedef float eigW_t;
+#else
+#define EIG_TYPE_W CUDA_R_64F
+typedef double eigW_t;
+#endif
+
+#define CUSOLVER_CHECK(call)                                                             \
+  do {                                                                                   \
+    cusolverStatus_t st_ = (call);                                                       \
+    if (st_ != CUSOLVER_STATUS_SUCCESS) {                                                \
+      fprintf(stderr, "cuSOLVER error %d at %s:%d\n", (int)st_, __FILE__, __LINE__);    \
+      exit(EXIT_FAILURE);                                                                \
+    }                                                                                    \
+  } while (0)
+
+static cusolverDnHandle_t g_handle = NULL;
+static cusolverDnParams_t g_params = NULL;
+static int *g_dInfo                = NULL; /* syevd status of the last call */
+static int *g_dBad                 = NULL; /* first nonzero status since the last check */
+static void *g_dWork               = NULL;
+static size_t g_dWorkCap           = 0;
+static void *g_hWork               = NULL;
+static size_t g_hWorkCap           = 0;
+#if PRECISION == 1
+static float *g_dW    = NULL; /* float eigenvalues, widened into dEval */
+static size_t g_dWCap = 0;
+#endif
+
+__global__ void kernel_eig_note_info(const int *info, int *bad)
+{
+  if (*info != 0 && *bad == 0) {
+    *bad = *info;
+  }
+}
+
+#if PRECISION == 1
+__global__ void kernel_eig_widen(int n, const float *w, double *e)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    e[i] = (double)w[i];
+  }
+}
+#endif
+
+static void cusolverEigen(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
 {
   if (g_handle == NULL) {
     CUSOLVER_CHECK(cusolverDnCreate(&g_handle));
     CUSOLVER_CHECK(cusolverDnCreateParams(&g_params));
-    GPU_CHECK_CALL(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
-    CUSOLVER_CHECK(cusolverDnSetStream(g_handle, g_stream));
-    GPU_CHECK_CALL(cudaMalloc((void **)&g_dInfo, sizeof(int)));
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_dInfo, sizeof(int)));
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_dBad, sizeof(int)));
+    GPU_CHECK_CALL(gpuMemset(g_dBad, 0, sizeof(int)));
   }
-  if (n > g_cap) {
-    if (g_dA) {
-      GPU_CHECK_CALL(cudaFree(g_dA));
-      GPU_CHECK_CALL(cudaFree(g_dV));
-      GPU_CHECK_CALL(cudaFree(g_dW));
-      GPU_CHECK_CALL(cudaFreeHost(g_hW));
+  CUSOLVER_CHECK(cusolverDnSetStream(g_handle, stream));
+
+  eigW_t *W;
+#if PRECISION == 1
+  if ((size_t)n > g_dWCap) {
+    GPU_CHECK_CALL(gpuStreamSynchronize(stream));
+    if (g_dW) {
+      GPU_CHECK_CALL(gpuFree(g_dW));
     }
-    size_t nn = (size_t)n * n;
-    GPU_CHECK_CALL(cudaMalloc((void **)&g_dA, nn * sizeof(V_ELE)));
-    GPU_CHECK_CALL(cudaMalloc((void **)&g_dV, nn * sizeof(V_ELE)));
-    GPU_CHECK_CALL(cudaMalloc((void **)&g_dW, (size_t)n * sizeof(eigW_t)));
-    GPU_CHECK_CALL(cudaMallocHost((void **)&g_hW, (size_t)n * sizeof(eigW_t)));
-    g_cap = n;
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_dW, (size_t)n * sizeof(float)));
+    g_dWCap = (size_t)n;
   }
-}
-
-extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
-{
-  if (n <= 0) {
-    return;
-  }
-  NVTX_RANGE_PUSH_C("denseEigen.cusolver", NVTX_C_RR);
-  ensureCapacity(n);
-  size_t bytes = (size_t)n * n * sizeof(V_ELE);
-
-  GPU_CHECK_CALL(cudaMemcpyAsync(g_dA, a, bytes, cudaMemcpyHostToDevice, g_stream));
+  W = g_dW;
+#else
+  W = dEval;
+#endif
 
   size_t dWork = 0, hWork = 0;
   CUSOLVER_CHECK(cusolverDnXsyevd_bufferSize(g_handle,
@@ -138,18 +181,20 @@ extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
       CUBLAS_FILL_MODE_LOWER,
       (int64_t)n,
       EIG_TYPE_A,
-      g_dA,
+      dA,
       (int64_t)n,
       EIG_TYPE_W,
-      g_dW,
+      W,
       EIG_TYPE_A,
       &dWork,
       &hWork));
   if (dWork > g_dWorkCap) {
+    /* The old workspace may still be read by queued work on `stream`. */
+    GPU_CHECK_CALL(gpuStreamSynchronize(stream));
     if (g_dWork) {
-      GPU_CHECK_CALL(cudaFree(g_dWork));
+      GPU_CHECK_CALL(gpuFree(g_dWork));
     }
-    GPU_CHECK_CALL(cudaMalloc(&g_dWork, dWork));
+    GPU_CHECK_CALL(gpuMalloc(&g_dWork, dWork));
     g_dWorkCap = dWork;
   }
   if (hWork > g_hWorkCap) {
@@ -157,71 +202,193 @@ extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
     g_hWork    = malloc(hWork);
     g_hWorkCap = hWork;
   }
-
   CUSOLVER_CHECK(cusolverDnXsyevd(g_handle,
       g_params,
       CUSOLVER_EIG_MODE_VECTOR,
       CUBLAS_FILL_MODE_LOWER,
       (int64_t)n,
       EIG_TYPE_A,
-      g_dA,
+      dA,
       (int64_t)n,
       EIG_TYPE_W,
-      g_dW,
+      W,
       EIG_TYPE_A,
       g_dWork,
       dWork,
       g_hWork,
       hWork,
       g_dInfo));
-
-  dim3 tb(32, 8);
-  dim3 grid((n + 31) / 32, (n + 31) / 32);
-  kernel_transpose_conj<<<grid, tb, 0, g_stream>>>(n, g_dA, g_dV);
+  kernel_eig_note_info<<<1, 1, 0, stream>>>(g_dInfo, g_dBad);
   GPU_CHECK_LAUNCH();
-
-  int info = 0;
-  GPU_CHECK_CALL(cudaMemcpyAsync(evec, g_dV, bytes, cudaMemcpyDeviceToHost, g_stream));
-  GPU_CHECK_CALL(cudaMemcpyAsync(
-      g_hW, g_dW, (size_t)n * sizeof(eigW_t), cudaMemcpyDeviceToHost, g_stream));
-  GPU_CHECK_CALL(cudaMemcpyAsync(&info, g_dInfo, sizeof(int), cudaMemcpyDeviceToHost, g_stream));
-  GPU_CHECK_CALL(cudaStreamSynchronize(g_stream));
-  if (info != 0) {
-    fprintf(stderr, "cusolverDnXsyevd failed: info=%d (n=%d)\n", info, n);
-    exit(EXIT_FAILURE);
-  }
-  for (int k = 0; k < n; k++) {
-    eval[k] = (double)g_hW[k];
-  }
-  NVTX_RANGE_POP();
+#if PRECISION == 1
+  kernel_eig_widen<<<(n + 255) / 256, 256, 0, stream>>>(n, g_dW, dEval);
+  GPU_CHECK_LAUNCH();
+#endif
 }
 
-extern "C" void gpuDenseEigenFree(void)
+static void cusolverFree(void)
 {
   if (g_handle == NULL) {
     return;
   }
-  cudaFree(g_dA);
-  cudaFree(g_dV);
-  cudaFree(g_dW);
-  cudaFreeHost(g_hW);
-  cudaFree(g_dInfo);
-  cudaFree(g_dWork);
+  GPU_CHECK_CALL(gpuFree(g_dInfo));
+  GPU_CHECK_CALL(gpuFree(g_dBad));
+  if (g_dWork) {
+    GPU_CHECK_CALL(gpuFree(g_dWork));
+  }
+#if PRECISION == 1
+  if (g_dW) {
+    GPU_CHECK_CALL(gpuFree(g_dW));
+  }
+  g_dW    = NULL;
+  g_dWCap = 0;
+#endif
   free(g_hWork);
   cusolverDnDestroyParams(g_params);
   cusolverDnDestroy(g_handle);
-  cudaStreamDestroy(g_stream);
-  g_handle = NULL;
-  g_params = NULL;
-  g_stream = NULL;
-  g_cap    = 0;
-  g_dA = g_dV = NULL;
-  g_dW = g_hW = NULL;
-  g_dInfo     = NULL;
-  g_dWork     = NULL;
-  g_dWorkCap  = 0;
-  g_hWork     = NULL;
-  g_hWorkCap  = 0;
+  g_handle   = NULL;
+  g_params   = NULL;
+  g_dInfo    = NULL;
+  g_dBad     = NULL;
+  g_dWork    = NULL;
+  g_dWorkCap = 0;
+  g_hWork    = NULL;
+  g_hWorkCap = 0;
+}
+#endif /* EIG_HAVE_CUSOLVER */
+
+/* ------------------------------------------------------------------ */
+/*  Jacobi fallback: stage through the host                            */
+/* ------------------------------------------------------------------ */
+
+static V_ELE *g_jA     = NULL, *g_jV = NULL;
+static double *g_jEval = NULL;
+static size_t g_jCap   = 0;
+
+static void jacobiStaged(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
+{
+  size_t nn = (size_t)n * (size_t)n;
+  if (nn > g_jCap) {
+    free(g_jA);
+    free(g_jV);
+    free(g_jEval);
+    g_jA    = (V_ELE *)malloc(nn * sizeof(V_ELE));
+    g_jV    = (V_ELE *)malloc(nn * sizeof(V_ELE));
+    g_jEval = (double *)malloc(nn * sizeof(double)); /* >= n */
+    g_jCap  = nn;
+  }
+  GPU_CHECK_CALL(gpuMemcpyAsync(g_jA, dA, nn * sizeof(V_ELE), gpuMemcpyDeviceToHost, stream));
+  GPU_CHECK_CALL(gpuStreamSynchronize(stream));
+  jacobiEigen(g_jA, n, g_jEval, g_jV);
+  /* evec row-major -> conjugated rows, the cuSOLVER layout */
+  for (int k = 0; k < n; k++) {
+    for (int i = 0; i < n; i++) {
+      g_jA[(size_t)k * n + i] = VCONJ(g_jV[(size_t)i * n + k]);
+    }
+  }
+  GPU_CHECK_CALL(gpuMemcpyAsync(dA, g_jA, nn * sizeof(V_ELE), gpuMemcpyHostToDevice, stream));
+  GPU_CHECK_CALL(gpuMemcpyAsync(
+      dEval, g_jEval, (size_t)n * sizeof(double), gpuMemcpyHostToDevice, stream));
+  /* g_jA / g_jEval are pageable and reused by the next call */
+  GPU_CHECK_CALL(gpuStreamSynchronize(stream));
 }
 
-#endif /* CHEB_EIGEN_CUSOLVER && RUNTIME_BACKEND_IS_CUDA */
+/* ------------------------------------------------------------------ */
+/*  Entry points                                                       */
+/* ------------------------------------------------------------------ */
+
+void gpuDenseEigenDevice(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
+{
+  if (n <= 0) {
+    return;
+  }
+  NVTX_RANGE_PUSH_C("denseEigen", NVTX_C_RR);
+#if EIG_HAVE_CUSOLVER
+  if (useCusolver()) {
+    cusolverEigen(dA, n, dEval, stream);
+    NVTX_RANGE_POP();
+    return;
+  }
+#endif
+  jacobiStaged(dA, n, dEval, stream);
+  NVTX_RANGE_POP();
+}
+
+void gpuDenseEigenCheck(void)
+{
+#if EIG_HAVE_CUSOLVER
+  if (g_dBad == NULL) {
+    return;
+  }
+  int bad = 0;
+  GPU_CHECK_CALL(gpuMemcpy(&bad, g_dBad, sizeof(int), gpuMemcpyDeviceToHost));
+  if (bad != 0) {
+    fprintf(stderr, "cusolverDnXsyevd failed: info=%d\n", bad);
+    exit(EXIT_FAILURE);
+  }
+#endif
+}
+
+/* Host wrapper state (micro-benchmark / tests only). */
+static gpuStream_t g_hStream = NULL;
+static V_ELE *g_hdA = NULL, *g_hdV = NULL;
+static double *g_hdEval = NULL;
+static int g_hCap       = 0;
+
+extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
+{
+  if (n <= 0) {
+    return;
+  }
+  if (g_hStream == NULL) {
+    GPU_CHECK_CALL(gpuStreamCreate(&g_hStream));
+  }
+  if (n > g_hCap) {
+    if (g_hdA) {
+      GPU_CHECK_CALL(gpuFree(g_hdA));
+      GPU_CHECK_CALL(gpuFree(g_hdV));
+      GPU_CHECK_CALL(gpuFree(g_hdEval));
+    }
+    size_t nn = (size_t)n * (size_t)n;
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdA, nn * sizeof(V_ELE)));
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdV, nn * sizeof(V_ELE)));
+    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdEval, (size_t)n * sizeof(double)));
+    g_hCap = n;
+  }
+  size_t bytes = (size_t)n * (size_t)n * sizeof(V_ELE);
+  GPU_CHECK_CALL(gpuMemcpyAsync(g_hdA, a, bytes, gpuMemcpyHostToDevice, g_hStream));
+  gpuDenseEigenDevice(g_hdA, n, g_hdEval, g_hStream);
+  launchEigRowsToEvec(n, g_hdA, g_hdV, g_hStream);
+  GPU_CHECK_CALL(gpuMemcpyAsync(evec, g_hdV, bytes, gpuMemcpyDeviceToHost, g_hStream));
+  GPU_CHECK_CALL(gpuMemcpyAsync(
+      eval, g_hdEval, (size_t)n * sizeof(double), gpuMemcpyDeviceToHost, g_hStream));
+  GPU_CHECK_CALL(gpuStreamSynchronize(g_hStream));
+  gpuDenseEigenCheck();
+}
+
+extern "C" void gpuDenseEigenFree(void)
+{
+#if EIG_HAVE_CUSOLVER
+  cusolverFree();
+#endif
+  if (g_hdA) {
+    GPU_CHECK_CALL(gpuFree(g_hdA));
+    GPU_CHECK_CALL(gpuFree(g_hdV));
+    GPU_CHECK_CALL(gpuFree(g_hdEval));
+  }
+  g_hdA    = NULL;
+  g_hdV    = NULL;
+  g_hdEval = NULL;
+  g_hCap   = 0;
+  if (g_hStream) {
+    GPU_CHECK_CALL(gpuStreamDestroy(g_hStream));
+  }
+  g_hStream = NULL;
+  free(g_jA);
+  free(g_jV);
+  free(g_jEval);
+  g_jA    = NULL;
+  g_jV    = NULL;
+  g_jEval = NULL;
+  g_jCap  = 0;
+}

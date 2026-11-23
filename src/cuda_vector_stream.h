@@ -89,6 +89,21 @@ typedef struct GpuVectorStream {
 
   /* Row-chunk slots: two input chunks (chunkRows x NS) and one output. */
   V_ELE *rA[GPU_VSTREAM_NSLOT], *rB[GPU_VSTREAM_NSLOT], *rO[GPU_VSTREAM_NSLOT];
+  /* Operands of the chunk in slot k as the row-chunk callbacks see them:
+   * the staging buffers above when streaming from the host, or pointers
+   * straight into Yd / AYd when the block is device-resident. */
+  const V_ELE *cA[GPU_VSTREAM_NSLOT], *cB[GPU_VSTREAM_NSLOT];
+  V_ELE *cO[GPU_VSTREAM_NSLOT];
+
+  /* Device-resident search space (gpu_vstream_create with residency on and
+   * enough free memory): Yd / AYd are vecRows x NS device blocks standing
+   * in for the host blocks Yh / AYh registered by gpu_vstream_attach. Every
+   * entry point maps those host pointers to Yd / AYd, so callers keep one
+   * code path for both placements. */
+  int resident;
+  V_ELE *Yd, *AYd;
+  const V_ELE *Yh, *AYh;
+  int *cnt; /* device scalar: rank-drop count / number of selected pairs */
 
   /* Dense scratch (device). */
   V_ELE *partial;    /* Gram / residual partial sums */
