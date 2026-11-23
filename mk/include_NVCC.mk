@@ -27,3 +27,13 @@ NVCCFLAGS = -O3 -g $(CUDA_ARCH) -Xcompiler "$(OPENMP)"
 DEFINES  += -D_GNU_SOURCE -DRUNTIME_BACKEND_IS_CUDA
 INCLUDES  =
 LIBS      = -lcudart -lm
+
+# Dense eigensolver for the ChebFD GPU path (ortho Gram + Rayleigh-Ritz):
+#   JACOBI   (default) host cyclic Jacobi
+#   CUSOLVER cusolverDnXsyevd on the device; SPARSEBENCH_EIGEN=jacobi at
+#            runtime switches the same binary back to Jacobi.
+CHEB_EIGEN ?= JACOBI
+ifeq ($(strip $(CHEB_EIGEN)),CUSOLVER)
+DEFINES  += -DCHEB_EIGEN_CUSOLVER
+LIBS     += -lcusolver
+endif

@@ -10,6 +10,7 @@
 
 #include "allocate.h"
 #include "chebFilter.h"
+#include "denseEigen.h"
 #include "denseJacobi.h"
 #include "kernel_dispatch.h"
 #include "matrix.h"
@@ -323,9 +324,9 @@ int chebOrthoCholQR2(GpuVectorStream *vs,
   int m = nc;
   for (int pass = 0; pass < passes && m > 0; pass++) {
     gpu_vstream_gram(vs, Y, NULL, m, G);
-    jacobiEigen(G, m, eval, evec);
+    denseEigen(G, m, eval, evec);
 
-    /* jacobiEigen returns eval ascending, so the linearly dependent
+    /* denseEigen returns eval ascending, so the linearly dependent
      * directions (sqrt(lambda) < tol) are a leading prefix: drop it. */
     int j0 = 0;
     while (j0 < m && sqrt(fmax(eval[j0], 0.0)) < tol) {
@@ -595,6 +596,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     printf("ChebFD: matrix device-resident (managed, prefetched); search space "
            "streamed from pinned host memory in %d-column sub-blocks\n",
         nb);
+    printf("ChebFD: dense eigensolver = %s\n", denseEigenName());
   }
 #endif
 
@@ -675,7 +677,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     AY->nc = m;
     gpu_vstream_spmmv(vs, Y->entries, AY->entries, m);
     gpu_vstream_gram(vs, Y->entries, AY->entries, m, H);
-    jacobiEigen(H, m, eval, evec);
+    denseEigen(H, m, eval, evec);
 #else
     rayleighRitz(A, Y, AY, m, nr, H, eval, evec);
 #endif
@@ -787,6 +789,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
           rowPasses);
     }
     gpu_vstream_free(vs);
+    denseEigenFree();
   }
 #endif
 
