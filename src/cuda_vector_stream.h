@@ -115,6 +115,7 @@ typedef struct GpuVectorStream {
   double *res2;      /* NS squared residual norms */
 
   gpuStream_t computeStream, copyStream;
+  void *blas; /* cublasHandle_t on computeStream (CUDA builds), else NULL */
   gpuEvent_t computeDone[GPU_VSTREAM_NSLOT], copyDone[GPU_VSTREAM_NSLOT];
 
   /* Statistics over the lifetime of the context. */

@@ -30,6 +30,15 @@
 #include "gpu_backend.h"
 #include "nvtx_marker.h"
 
+/* CUDA builds run the dense block products (Gram matrices, block update)
+ * through cuBLAS; HIP keeps the hand-written kernels. */
+#if defined(RUNTIME_BACKEND_IS_CUDA)
+#define VS_CUBLAS 1
+#include <cublas_v2.h>
+#else
+#define VS_CUBLAS 0
+#endif
+
 #define UPD_COLS 32
 #define UPD_ROWS 8
 #define RES_COLS 32
@@ -230,6 +239,71 @@ __global__ void kernel_vs_select(int m, const double *eval, double lo, double hi
   }
 }
 
+#if VS_CUBLAS
+/* ------------------------------------------------------------------ */
+/*  cuBLAS                                                             */
+/* ------------------------------------------------------------------ */
+/* The blocks are row-major; cuBLAS reads a row-major r x c block with
+ * leading dimension ld as its column-major transpose (c x r, ld). With
+ * Ac = A^T, Bc = B^T (m x rows):
+ *   G = A^H B (row-major m x m) is, read column-major, Gc = Bc Ac^H: one
+ *     gemm NC per row chunk, accumulated with beta = 1. herk / herkx would
+ *     form only one triangle, but for these tall-skinny shapes (m in the
+ *     hundreds, rows in the 10^4..10^5) they measured slower than the full
+ *     gemm (herkx up to ~7x). kernel_vs_mirror_upper then copies the
+ *     row-major upper triangle over the lower one, so G is exactly
+ *     Hermitian like the hand-written Gram kernels made it;
+ *   Out = In B (row-major rows x mOut) is Outc = Bc Inc: gemm NN. */
+#if defined(USE_COMPLEX)
+#if PRECISION == 1
+typedef cuComplex blasT;
+#define BLAS_GEMM cublasCgemm
+#define BLAS_OP_H CUBLAS_OP_C
+static inline blasT blasOne(void) { return make_cuComplex(1.0f, 0.0f); }
+static inline blasT blasZero(void) { return make_cuComplex(0.0f, 0.0f); }
+#else
+typedef cuDoubleComplex blasT;
+#define BLAS_GEMM cublasZgemm
+#define BLAS_OP_H CUBLAS_OP_C
+static inline blasT blasOne(void) { return make_cuDoubleComplex(1.0, 0.0); }
+static inline blasT blasZero(void) { return make_cuDoubleComplex(0.0, 0.0); }
+#endif
+#else
+#if PRECISION == 1
+typedef float blasT;
+#define BLAS_GEMM cublasSgemm
+#define BLAS_OP_H CUBLAS_OP_T
+#else
+typedef double blasT;
+#define BLAS_GEMM cublasDgemm
+#define BLAS_OP_H CUBLAS_OP_T
+#endif
+static inline blasT blasOne(void) { return (blasT)1; }
+static inline blasT blasZero(void) { return (blasT)0; }
+#endif
+
+#define CUBLAS_CHECK(call)                                                               \
+  do {                                                                                   \
+    cublasStatus_t st_ = (call);                                                         \
+    if (st_ != CUBLAS_STATUS_SUCCESS) {                                                  \
+      fprintf(stderr, "cuBLAS error %d at %s:%d\n", (int)st_, __FILE__, __LINE__);      \
+      exit(EXIT_FAILURE);                                                                \
+    }                                                                                    \
+  } while (0)
+
+#define VS_BLAS(s) ((cublasHandle_t)(s)->blas)
+
+/* G[j][i] = conj(G[i][j]) for i < j (row-major m x m). */
+__global__ void kernel_vs_mirror_upper(int m, V_ELE *G)
+{
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = blockIdx.y * blockDim.y + threadIdx.y;
+  if (i < m && j < m && i < j) {
+    G[(size_t)j * m + i] = VCONJ(G[(size_t)i * m + j]);
+  }
+}
+#endif /* VS_CUBLAS */
+
 /* ------------------------------------------------------------------ */
 /*  Context                                                           */
 /* ------------------------------------------------------------------ */
@@ -307,7 +381,16 @@ extern "C" GpuVectorStream *gpu_vstream_create(
   GPU_CHECK_CALL(gpuMalloc((void **)&s->sel, (size_t)NS * sizeof(int)));
   GPU_CHECK_CALL(gpuMalloc((void **)&s->res2, (size_t)NS * sizeof(double)));
   GPU_CHECK_CALL(gpuMalloc((void **)&s->cnt, sizeof(int)));
+#if VS_CUBLAS
+  {
+    cublasHandle_t h;
+    CUBLAS_CHECK(cublasCreate(&h));
+    CUBLAS_CHECK(cublasSetStream(h, s->computeStream));
+    s->blas = (void *)h;
+  }
+#else
   ensurePartial(s, (size_t)gramSubs(NS) * nn);
+#endif
   GPU_CHECK_CALL(gpuDeviceSynchronize());
 
   /* Device-resident Y / AY when both fit next to the scratch above (and the
@@ -447,6 +530,9 @@ extern "C" void gpu_vstream_free(GpuVectorStream *s)
   GPU_CHECK_CALL(gpuFree(s->sel));
   GPU_CHECK_CALL(gpuFree(s->res2));
   GPU_CHECK_CALL(gpuFree(s->cnt));
+#if VS_CUBLAS
+  CUBLAS_CHECK(cublasDestroy(VS_BLAS(s)));
+#endif
   if (s->Yd != NULL) {
     GPU_CHECK_CALL(gpuFree(s->Yd));
     GPU_CHECK_CALL(gpuFree(s->AYd));
@@ -793,7 +879,26 @@ static void gramChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
 {
   (void)r0;
   const GramCtx *c = (const GramCtx *)vctx;
-  const V_ELE *Bp  = c->useB ? s->cB[k] : s->cA[k];
+#if VS_CUBLAS
+  /* Gc += Bc Ac^H over this chunk's rows (see above). */
+  blasT one       = blasOne();
+  const V_ELE *Bp = c->useB ? s->cB[k] : s->cA[k];
+  CUBLAS_CHECK(BLAS_GEMM(VS_BLAS(s),
+      CUBLAS_OP_N,
+      BLAS_OP_H,
+      c->m,
+      c->m,
+      (int)rows,
+      &one,
+      (const blasT *)Bp,
+      c->m,
+      (const blasT *)s->cA[k],
+      c->m,
+      &one,
+      (blasT *)s->G,
+      c->m));
+#else
+  const V_ELE *Bp = c->useB ? s->cB[k] : s->cA[k];
   launchGram(rows,
       c->m,
       s->cA[k],
@@ -804,6 +909,7 @@ static void gramChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
       s->G,
       1,
       s->computeStream);
+#endif
 }
 
 /* s->G = A^H B (B == A or NULL: A^H A), left on the device. */
@@ -811,7 +917,9 @@ static void gramDevice(GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int
 {
   NVTX_RANGE_PUSH_C("gpu.vstream.gram", NVTX_C_RR);
   size_t mm = (size_t)m * (size_t)m;
+#if !VS_CUBLAS
   ensurePartial(s, (size_t)gramSubs(m) * mm);
+#endif
   GPU_CHECK_CALL(gpuMemsetAsync(s->G, 0, mm * sizeof(V_ELE), s->computeStream));
   GramCtx c;
   c.m    = m;
@@ -824,6 +932,12 @@ static void gramDevice(GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int
       0,
       gramChunk,
       &c);
+#if VS_CUBLAS
+  dim3 tb(32, 8);
+  dim3 grid((m + 31) / 32, (m + 7) / 8);
+  kernel_vs_mirror_upper<<<grid, tb, 0, s->computeStream>>>(m, s->G);
+  GPU_CHECK_LAUNCH();
+#endif
   NVTX_RANGE_POP();
 }
 
@@ -831,6 +945,7 @@ extern "C" void gpu_vstream_gram(
     GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int m, V_ELE *Gh)
 {
   gramDevice(s, Ah, Bh, m);
+  GPU_CHECK_CALL(gpuStreamSynchronize(s->computeStream));
   GPU_CHECK_CALL(gpuMemcpy(
       Gh, s->G, (size_t)m * (size_t)m * sizeof(V_ELE), gpuMemcpyDeviceToHost));
 }
@@ -844,10 +959,29 @@ static void updateChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, voi
 {
   (void)r0;
   const UpdCtx *c = (const UpdCtx *)vctx;
+#if VS_CUBLAS
+  /* Outc (mOut x rows) = Bc (mOut x m) Inc (m x rows); see above. */
+  blasT one = blasOne(), zero = blasZero();
+  CUBLAS_CHECK(BLAS_GEMM(VS_BLAS(s),
+      CUBLAS_OP_N,
+      CUBLAS_OP_N,
+      c->mOut,
+      (int)rows,
+      c->m,
+      &one,
+      (const blasT *)s->B,
+      c->mOut,
+      (const blasT *)s->cA[k],
+      c->m,
+      &zero,
+      (blasT *)s->cO[k],
+      c->mOut));
+#else
   dim3 grid((rows + UPD_ROWS - 1) / UPD_ROWS, (c->mOut + UPD_COLS - 1) / UPD_COLS);
   kernel_vs_block_update<<<grid, dim3(UPD_COLS, UPD_ROWS), 0, s->computeStream>>>(
       rows, c->m, s->cA[k], (CG_UINT)c->m, s->B, c->mOut, s->cO[k]);
   GPU_CHECK_LAUNCH();
+#endif
 }
 
 /* Y (stride m) <- Y s->B (B already on the device), at stride mOut. */

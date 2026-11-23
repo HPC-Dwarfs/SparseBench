@@ -26,7 +26,8 @@ NVCCFLAGS = -O3 -g $(CUDA_ARCH) -Xcompiler "$(OPENMP)"
 
 DEFINES  += -D_GNU_SOURCE -DRUNTIME_BACKEND_IS_CUDA
 INCLUDES  =
-LIBS      = -lcudart -lm
+# cuBLAS: ChebFD Gram matrices and block update (cuda_vector_stream.cu)
+LIBS      = -lcudart -lcublas -lm
 
 # Dense eigensolver for the ChebFD GPU path (ortho Gram + Rayleigh-Ritz):
 #   CUSOLVER (default) cusolverDnXsyevd on the device; SPARSEBENCH_EIGEN=jacobi
