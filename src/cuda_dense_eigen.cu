@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cuda_dense_kernels.cuh"
 #include "denseEigen.h"
 #include "denseJacobi.h"
 #include "gpu_backend.h"
@@ -109,14 +110,7 @@ typedef float eigW_t;
 typedef double eigW_t;
 #endif
 
-#define CUSOLVER_CHECK(call)                                                             \
-  do {                                                                                   \
-    cusolverStatus_t st_ = (call);                                                       \
-    if (st_ != CUSOLVER_STATUS_SUCCESS) {                                                \
-      fprintf(stderr, "cuSOLVER error %d at %s:%d\n", (int)st_, __FILE__, __LINE__);    \
-      exit(EXIT_FAILURE);                                                                \
-    }                                                                                    \
-  } while (0)
+#define CUSOLVER_CHECK(call) GPU_LIB_CHECK((call), CUSOLVER_STATUS_SUCCESS, "cuSOLVER")
 
 static cusolverDnHandle_t g_handle = NULL;
 static cusolverDnParams_t g_params = NULL;
@@ -162,12 +156,8 @@ static void cusolverEigen(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
   eigW_t *W;
 #if PRECISION == 1
   if ((size_t)n > g_dWCap) {
-    GPU_CHECK_CALL(gpuStreamSynchronize(stream));
-    if (g_dW) {
-      GPU_CHECK_CALL(gpuFree(g_dW));
-    }
-    GPU_CHECK_CALL(gpuMalloc((void **)&g_dW, (size_t)n * sizeof(float)));
-    g_dWCap = (size_t)n;
+    GPU_CHECK_CALL(gpuStreamSynchronize(stream)); /* queued work may read the old one */
+    gpuGrowBuffer((void **)&g_dW, &g_dWCap, (size_t)n, sizeof(float));
   }
   W = g_dW;
 #else
@@ -191,11 +181,7 @@ static void cusolverEigen(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
   if (dWork > g_dWorkCap) {
     /* The old workspace may still be read by queued work on `stream`. */
     GPU_CHECK_CALL(gpuStreamSynchronize(stream));
-    if (g_dWork) {
-      GPU_CHECK_CALL(gpuFree(g_dWork));
-    }
-    GPU_CHECK_CALL(gpuMalloc(&g_dWork, dWork));
-    g_dWorkCap = dWork;
+    gpuGrowBuffer(&g_dWork, &g_dWorkCap, dWork, 1);
   }
   if (hWork > g_hWorkCap) {
     free(g_hWork);
@@ -221,7 +207,8 @@ static void cusolverEigen(V_ELE *dA, int n, double *dEval, gpuStream_t stream)
   kernel_eig_note_info<<<1, 1, 0, stream>>>(g_dInfo, g_dBad);
   GPU_CHECK_LAUNCH();
 #if PRECISION == 1
-  kernel_eig_widen<<<(n + 255) / 256, 256, 0, stream>>>(n, g_dW, dEval);
+  kernel_eig_widen<<<(n + LIN_THREADS - 1) / LIN_THREADS, LIN_THREADS, 0, stream>>>(
+      n, g_dW, dEval);
   GPU_CHECK_LAUNCH();
 #endif
 }
@@ -333,7 +320,7 @@ void gpuDenseEigenCheck(void)
 static gpuStream_t g_hStream = NULL;
 static V_ELE *g_hdA = NULL, *g_hdV = NULL;
 static double *g_hdEval = NULL;
-static int g_hCap       = 0;
+static size_t g_hCapA = 0, g_hCapV = 0, g_hCapE = 0; /* capacities, elements */
 
 extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
 {
@@ -343,18 +330,10 @@ extern "C" void gpuDenseEigen(V_ELE *a, int n, double *eval, V_ELE *evec)
   if (g_hStream == NULL) {
     GPU_CHECK_CALL(gpuStreamCreate(&g_hStream));
   }
-  if (n > g_hCap) {
-    if (g_hdA) {
-      GPU_CHECK_CALL(gpuFree(g_hdA));
-      GPU_CHECK_CALL(gpuFree(g_hdV));
-      GPU_CHECK_CALL(gpuFree(g_hdEval));
-    }
-    size_t nn = (size_t)n * (size_t)n;
-    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdA, nn * sizeof(V_ELE)));
-    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdV, nn * sizeof(V_ELE)));
-    GPU_CHECK_CALL(gpuMalloc((void **)&g_hdEval, (size_t)n * sizeof(double)));
-    g_hCap = n;
-  }
+  size_t nn = (size_t)n * (size_t)n;
+  gpuGrowBuffer((void **)&g_hdA, &g_hCapA, nn, sizeof(V_ELE));
+  gpuGrowBuffer((void **)&g_hdV, &g_hCapV, nn, sizeof(V_ELE));
+  gpuGrowBuffer((void **)&g_hdEval, &g_hCapE, (size_t)n, sizeof(double));
   size_t bytes = (size_t)n * (size_t)n * sizeof(V_ELE);
   GPU_CHECK_CALL(gpuMemcpyAsync(g_hdA, a, bytes, gpuMemcpyHostToDevice, g_hStream));
   gpuDenseEigenDevice(g_hdA, n, g_hdEval, g_hStream);
@@ -371,15 +350,15 @@ extern "C" void gpuDenseEigenFree(void)
 #if EIG_HAVE_CUSOLVER
   cusolverFree();
 #endif
-  if (g_hdA) {
-    GPU_CHECK_CALL(gpuFree(g_hdA));
-    GPU_CHECK_CALL(gpuFree(g_hdV));
-    GPU_CHECK_CALL(gpuFree(g_hdEval));
-  }
+  GPU_CHECK_CALL(gpuFree(g_hdA)); /* gpuFree(NULL) is a no-op */
+  GPU_CHECK_CALL(gpuFree(g_hdV));
+  GPU_CHECK_CALL(gpuFree(g_hdEval));
   g_hdA    = NULL;
   g_hdV    = NULL;
   g_hdEval = NULL;
-  g_hCap   = 0;
+  g_hCapA  = 0;
+  g_hCapV  = 0;
+  g_hCapE  = 0;
   if (g_hStream) {
     GPU_CHECK_CALL(gpuStreamDestroy(g_hStream));
   }

@@ -132,6 +132,17 @@ static inline GCXX_RUNTIME_BACKEND(Error_t) gpuMemPrefetch(
 // Launch check
 #define GPU_CHECK_LAUNCH() GPU_CHECK_CALL(GCXX_RUNTIME_BACKEND(GetLastError)())
 
+/* Status check for math libraries (cuBLAS, cuSOLVER, ...): `ok` is the
+ * library's success value, `lib` its name for the message. */
+#define GPU_LIB_CHECK(call, ok, lib)                                                     \
+  do {                                                                                   \
+    auto st_ = (call);                                                                   \
+    if (st_ != (ok)) {                                                                   \
+      fprintf(stderr, "%s error %d at %s:%d\n", (lib), (int)st_, __FILE__, __LINE__);   \
+      exit(EXIT_FAILURE);                                                                \
+    }                                                                                    \
+  } while (0)
+
 /* --- Portable type aliases ---------------------------------------- */
 typedef GCXX_RUNTIME_BACKEND(Error_t) gpuError_t;
 typedef GCXX_RUNTIME_BACKEND(Stream_t) gpuStream_t;

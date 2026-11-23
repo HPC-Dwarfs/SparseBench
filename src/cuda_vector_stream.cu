@@ -112,6 +112,7 @@ __global__ void kernel_vs_axpby3(size_t n,
   }
 }
 
+#if !VS_CUBLAS
 /* Out[r, jo] = sum_i In[r, i] * B[i, jo]  (In: rows x m, ld ldIn; B: m x
  * mOut row-major; Out: rows x mOut, ld mOut). Threads run over output
  * columns so B reads coalesce and each In element is a warp broadcast. */
@@ -134,6 +135,7 @@ __global__ void kernel_vs_block_update(CG_UINT rows,
   }
   Out[(size_t)r * (size_t)mOut + (size_t)jo] = acc;
 }
+#endif
 
 /* Squared Ritz residual partials over one row chunk: for each selected
  * pair k = sel[t], v_r = sum_j (AY[r,j] - eval_k Y[r,j]) evec[j,k];
@@ -201,13 +203,11 @@ __global__ void kernel_vs_ritz_accum(
  * the directions the rank-revealing Cholesky-QR drops. */
 __global__ void kernel_vs_count_dropped(int m, const double *eval, double thresh, int *cnt)
 {
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int j = 0;
-    while (j < m && eval[j] < thresh) {
-      j++;
-    }
-    *cnt = j;
+  int j = 0;
+  while (j < m && eval[j] < thresh) {
+    j++;
   }
+  *cnt = j;
 }
 
 /* Loewdin update matrix B (m x mOut row-major) from the conjugated-rows
@@ -225,18 +225,16 @@ __global__ void kernel_vs_loewdin(
 }
 
 /* sel[0:*cnt] = { k : lo <= eval[k] <= hi } in ascending k. m is at most a
- * few thousand, so one thread keeps the order without a scan. */
+ * few thousand, so one thread keeps the order without a scan (<<<1, 1>>>). */
 __global__ void kernel_vs_select(int m, const double *eval, double lo, double hi, int *sel, int *cnt)
 {
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    int n = 0;
-    for (int k = 0; k < m; k++) {
-      if (eval[k] >= lo && eval[k] <= hi) {
-        sel[n++] = k;
-      }
+  int n = 0;
+  for (int k = 0; k < m; k++) {
+    if (eval[k] >= lo && eval[k] <= hi) {
+      sel[n++] = k;
     }
-    *cnt = n;
   }
+  *cnt = n;
 }
 
 #if VS_CUBLAS
@@ -259,14 +257,10 @@ __global__ void kernel_vs_select(int m, const double *eval, double lo, double hi
 typedef cuComplex blasT;
 #define BLAS_GEMM cublasCgemm
 #define BLAS_OP_H CUBLAS_OP_C
-static inline blasT blasOne(void) { return make_cuComplex(1.0f, 0.0f); }
-static inline blasT blasZero(void) { return make_cuComplex(0.0f, 0.0f); }
 #else
 typedef cuDoubleComplex blasT;
 #define BLAS_GEMM cublasZgemm
 #define BLAS_OP_H CUBLAS_OP_C
-static inline blasT blasOne(void) { return make_cuDoubleComplex(1.0, 0.0); }
-static inline blasT blasZero(void) { return make_cuDoubleComplex(0.0, 0.0); }
 #endif
 #else
 #if PRECISION == 1
@@ -278,18 +272,7 @@ typedef double blasT;
 #define BLAS_GEMM cublasDgemm
 #define BLAS_OP_H CUBLAS_OP_T
 #endif
-static inline blasT blasOne(void) { return (blasT)1; }
-static inline blasT blasZero(void) { return (blasT)0; }
 #endif
-
-#define CUBLAS_CHECK(call)                                                               \
-  do {                                                                                   \
-    cublasStatus_t st_ = (call);                                                         \
-    if (st_ != CUBLAS_STATUS_SUCCESS) {                                                  \
-      fprintf(stderr, "cuBLAS error %d at %s:%d\n", (int)st_, __FILE__, __LINE__);      \
-      exit(EXIT_FAILURE);                                                                \
-    }                                                                                    \
-  } while (0)
 
 #define VS_BLAS(s) ((cublasHandle_t)(s)->blas)
 
@@ -314,6 +297,22 @@ __global__ void kernel_vs_mirror_upper(int m, V_ELE *G)
 static void ensurePartial(GpuVectorStream *s, size_t elems)
 {
   gpuGrowBuffer((void **)&s->partial, &s->partialCap, elems, sizeof(V_ELE));
+}
+
+/* Row-chunk staging buffers (chunkRows x NS each). Allocated up front for
+ * streamed contexts; a resident one allocates them only if a host block
+ * that is not its attached search space reaches a row pass. */
+static void ensureStaging(GpuVectorStream *s)
+{
+  if (s->rA[0] != NULL) {
+    return;
+  }
+  size_t rowChunk = (size_t)s->chunkRows * (size_t)s->NS * sizeof(V_ELE);
+  for (int k = 0; k < GPU_VSTREAM_NSLOT; k++) {
+    GPU_CHECK_CALL(gpuMalloc((void **)&s->rA[k], rowChunk));
+    GPU_CHECK_CALL(gpuMalloc((void **)&s->rB[k], rowChunk));
+    GPU_CHECK_CALL(gpuMalloc((void **)&s->rO[k], rowChunk));
+  }
 }
 
 extern "C" GpuVectorStream *gpu_vstream_create(
@@ -365,10 +364,6 @@ extern "C" GpuVectorStream *gpu_vstream_create(
     /* Columns beyond a partial last sub-block are never written by the
      * kernels; zeroed once so the full-width axpby stays finite. */
     GPU_CHECK_CALL(gpuMemset(s->X[k], 0, colBytes));
-
-    GPU_CHECK_CALL(gpuMalloc((void **)&s->rA[k], rowChunk));
-    GPU_CHECK_CALL(gpuMalloc((void **)&s->rB[k], rowChunk));
-    GPU_CHECK_CALL(gpuMalloc((void **)&s->rO[k], rowChunk));
   }
   GPU_CHECK_CALL(gpuMalloc((void **)&s->U, colBytes));
   GPU_CHECK_CALL(gpuMalloc((void **)&s->W, colBytes));
@@ -384,8 +379,8 @@ extern "C" GpuVectorStream *gpu_vstream_create(
 #if VS_CUBLAS
   {
     cublasHandle_t h;
-    CUBLAS_CHECK(cublasCreate(&h));
-    CUBLAS_CHECK(cublasSetStream(h, s->computeStream));
+    GPU_LIB_CHECK(cublasCreate(&h), CUBLAS_STATUS_SUCCESS, "cuBLAS");
+    GPU_LIB_CHECK(cublasSetStream(h, s->computeStream), CUBLAS_STATUS_SUCCESS, "cuBLAS");
     s->blas = (void *)h;
   }
 #else
@@ -396,18 +391,19 @@ extern "C" GpuVectorStream *gpu_vstream_create(
   /* Device-resident Y / AY when both fit next to the scratch above (and the
    * already-prefetched matrix) with 5 % of the device left as headroom.
    * Zeroed so the SCS padding rows start (and, as every pass is row-local,
-   * stay) zero. */
+   * stay) zero. Decided before the row-chunk staging buffers, which only a
+   * streamed context needs (ensureStaging). */
   size_t blockB = (size_t)s->vecRows * (size_t)NS * sizeof(V_ELE);
-  if (residency) {
-    size_t fr = 0, tot = 0;
-    GPU_CHECK_CALL(GCXX_RUNTIME_BACKEND(MemGetInfo)(&fr, &tot));
-    if (2 * blockB + tot / 20 <= fr) {
-      GPU_CHECK_CALL(gpuMalloc((void **)&s->Yd, blockB));
-      GPU_CHECK_CALL(gpuMalloc((void **)&s->AYd, blockB));
-      GPU_CHECK_CALL(gpuMemset(s->Yd, 0, blockB));
-      GPU_CHECK_CALL(gpuMemset(s->AYd, 0, blockB));
-      s->resident = 1;
-    }
+  size_t freeB = 0, totalB = 0;
+  GPU_CHECK_CALL(GCXX_RUNTIME_BACKEND(MemGetInfo)(&freeB, &totalB));
+  if (residency && 2 * blockB + totalB / 20 <= freeB) {
+    GPU_CHECK_CALL(gpuMalloc((void **)&s->Yd, blockB));
+    GPU_CHECK_CALL(gpuMalloc((void **)&s->AYd, blockB));
+    GPU_CHECK_CALL(gpuMemset(s->Yd, 0, blockB));
+    GPU_CHECK_CALL(gpuMemset(s->AYd, 0, blockB));
+    s->resident = 1;
+  } else {
+    ensureStaging(s);
   }
 
   double mib = 1.0 / (1024.0 * 1024.0);
@@ -422,15 +418,13 @@ extern "C" GpuVectorStream *gpu_vstream_create(
         NS,
         (unsigned)s->chunkRows,
         (double)(COL_BUFFERS * colBytes) * mib,
-        (double)(ROW_BUFFERS * rowChunk) * mib);
+        s->resident ? 0.0 : (double)(ROW_BUFFERS * rowChunk) * mib);
   }
 
   /* Oversubscription is silent: the managed matrix still "fits" once the
    * scratch has taken the device, but its pages then thrash between host
    * and device and the filter runs ~6x slower per row. Warn while there
    * is still a knob to turn (a smaller cheb_nb halves the scratch). */
-  size_t freeB = 0, totalB = 0;
-  GPU_CHECK_CALL(GCXX_RUNTIME_BACKEND(MemGetInfo)(&freeB, &totalB));
   size_t matrixB = 0;
 #ifdef SCS
   matrixB = (size_t)A->nElems * (sizeof(V_ELE) + sizeof(CG_UINT)) +
@@ -439,10 +433,10 @@ extern "C" GpuVectorStream *gpu_vstream_create(
   matrixB = (size_t)A->nnz * (sizeof(V_ELE) + sizeof(CG_UINT)) +
             ((size_t)A->nr + 1) * sizeof(CG_UINT);
 #endif
-  /* freeB was sampled after this context's scratch was allocated; the
-   * matrix may or may not have been prefetched yet (managed), so compare
-   * against the total budget instead. */
-  size_t scratchB = COL_BUFFERS * colBytes + ROW_BUFFERS * rowChunk;
+  /* The matrix may or may not have been prefetched yet (managed), so
+   * compare against the total budget rather than the free memory. */
+  size_t scratchB = COL_BUFFERS * colBytes +
+                    (s->resident ? 2 * blockB : ROW_BUFFERS * rowChunk);
   if (matrixB + scratchB > (size_t)(0.92 * (double)totalB)) {
     fprintf(stderr,
         "Warning: ChebFD device footprint %.1f GiB (matrix %.1f + streaming scratch "
@@ -531,7 +525,7 @@ extern "C" void gpu_vstream_free(GpuVectorStream *s)
   GPU_CHECK_CALL(gpuFree(s->res2));
   GPU_CHECK_CALL(gpuFree(s->cnt));
 #if VS_CUBLAS
-  CUBLAS_CHECK(cublasDestroy(VS_BLAS(s)));
+  GPU_LIB_CHECK(cublasDestroy(VS_BLAS(s)), CUBLAS_STATUS_SUCCESS, "cuBLAS");
 #endif
   if (s->Yd != NULL) {
     GPU_CHECK_CALL(gpuFree(s->Yd));
@@ -771,9 +765,21 @@ static void spmmvSubBlock(GpuVectorStream *s, int k, CG_UINT w, void *ctx)
 extern "C" void gpu_vstream_spmmv(GpuVectorStream *s, const V_ELE *Yh, V_ELE *AYh, int nc)
 {
   NVTX_RANGE_PUSH_C("gpu.vstream.spmmv", NVTX_C_MATVEC);
-  V_ELE *out[GPU_VSTREAM_NSLOT] = { s->U, s->W };
-  colBlockPipeline(
-      s, resolve(s, Yh), (CG_UINT)nc, (V_ELE *)resolve(s, AYh), out, spmmvSubBlock, out);
+  const V_ELE *Y = resolve(s, Yh);
+  V_ELE *AY      = (V_ELE *)resolve(s, AYh);
+  if (onDevice(s, Y) && onDevice(s, AY)) {
+    /* Both blocks resident at stride nc: the sub-block kernels read and
+     * write them in place (same widths as the staged path, ld = nc). */
+    for (int v0 = 0; v0 < nc; v0 += s->nb) {
+      gpu_launch_spmmv(
+          s->A, s->computeStream, Y + v0, AY + v0, (CG_UINT)MIN(s->nb, nc - v0), (CG_UINT)nc);
+    }
+    GPU_CHECK_CALL(gpuStreamSynchronize(s->computeStream));
+    s->colPasses++;
+  } else {
+    V_ELE *out[GPU_VSTREAM_NSLOT] = { s->U, s->W };
+    colBlockPipeline(s, Y, (CG_UINT)nc, AY, out, spmmvSubBlock, out);
+  }
   NVTX_RANGE_POP();
 }
 
@@ -820,6 +826,9 @@ static void rowChunkPipeline(GpuVectorStream *s,
   const int devB      = onDevice(s, Bh);
   const int devOut    = onDevice(s, outH);
   const int stageOut  = outH != NULL && !devOut;
+  if (!devA || (Bh != NULL && !devB) || stageOut) {
+    ensureStaging(s);
+  }
 
   for (int i = 0; i < nChunks; i++) {
     int k        = i % GPU_VSTREAM_NSLOT;
@@ -879,26 +888,27 @@ static void gramChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, void 
 {
   (void)r0;
   const GramCtx *c = (const GramCtx *)vctx;
+  const V_ELE *Bp  = c->useB ? s->cB[k] : s->cA[k];
 #if VS_CUBLAS
   /* Gc += Bc Ac^H over this chunk's rows (see above). */
-  blasT one       = blasOne();
-  const V_ELE *Bp = c->useB ? s->cB[k] : s->cA[k];
-  CUBLAS_CHECK(BLAS_GEMM(VS_BLAS(s),
+  const V_ELE one = VCONST(1, 0);
+  GPU_LIB_CHECK(BLAS_GEMM(VS_BLAS(s),
       CUBLAS_OP_N,
       BLAS_OP_H,
       c->m,
       c->m,
       (int)rows,
-      &one,
+      (const blasT *)&one,
       (const blasT *)Bp,
       c->m,
       (const blasT *)s->cA[k],
       c->m,
-      &one,
+      (const blasT *)&one,
       (blasT *)s->G,
-      c->m));
+      c->m),
+      CUBLAS_STATUS_SUCCESS,
+      "cuBLAS");
 #else
-  const V_ELE *Bp = c->useB ? s->cB[k] : s->cA[k];
   launchGram(rows,
       c->m,
       s->cA[k],
@@ -933,8 +943,8 @@ static void gramDevice(GpuVectorStream *s, const V_ELE *Ah, const V_ELE *Bh, int
       gramChunk,
       &c);
 #if VS_CUBLAS
-  dim3 tb(32, 8);
-  dim3 grid((m + 31) / 32, (m + 7) / 8);
+  dim3 tb(UPD_COLS, UPD_ROWS);
+  dim3 grid((m + UPD_COLS - 1) / UPD_COLS, (m + UPD_ROWS - 1) / UPD_ROWS);
   kernel_vs_mirror_upper<<<grid, tb, 0, s->computeStream>>>(m, s->G);
   GPU_CHECK_LAUNCH();
 #endif
@@ -961,21 +971,23 @@ static void updateChunk(GpuVectorStream *s, int k, CG_UINT r0, CG_UINT rows, voi
   const UpdCtx *c = (const UpdCtx *)vctx;
 #if VS_CUBLAS
   /* Outc (mOut x rows) = Bc (mOut x m) Inc (m x rows); see above. */
-  blasT one = blasOne(), zero = blasZero();
-  CUBLAS_CHECK(BLAS_GEMM(VS_BLAS(s),
+  const V_ELE one = VCONST(1, 0), zero = VCONST(0, 0);
+  GPU_LIB_CHECK(BLAS_GEMM(VS_BLAS(s),
       CUBLAS_OP_N,
       CUBLAS_OP_N,
       c->mOut,
       (int)rows,
       c->m,
-      &one,
+      (const blasT *)&one,
       (const blasT *)s->B,
       c->mOut,
       (const blasT *)s->cA[k],
       c->m,
-      &zero,
+      (const blasT *)&zero,
       (blasT *)s->cO[k],
-      c->mOut));
+      c->mOut),
+      CUBLAS_STATUS_SUCCESS,
+      "cuBLAS");
 #else
   dim3 grid((rows + UPD_ROWS - 1) / UPD_ROWS, (c->mOut + UPD_COLS - 1) / UPD_COLS);
   kernel_vs_block_update<<<grid, dim3(UPD_COLS, UPD_ROWS), 0, s->computeStream>>>(
@@ -1113,8 +1125,8 @@ extern "C" int gpu_vstream_orthoCholQR2(
       m = 0;
       break;
     }
-    dim3 tb(32, 8);
-    dim3 grid((mNew + 31) / 32, (m + 7) / 8);
+    dim3 tb(UPD_COLS, UPD_ROWS);
+    dim3 grid((mNew + UPD_COLS - 1) / UPD_COLS, (m + UPD_ROWS - 1) / UPD_ROWS);
     kernel_vs_loewdin<<<grid, tb, 0, s->computeStream>>>(m, j0, mNew, s->G, s->eval, s->B);
     GPU_CHECK_LAUNCH();
     updateDevice(s, Yh, m, mNew);

@@ -305,18 +305,6 @@ int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol)
   return m;
 }
 
-#if CHEB_GPU
-/* Step 6 on the GPU: rank-revealing Cholesky-QR in Loewdin form. Per pass:
- * G = Y^H Y, eigenpairs of the m x m G, drop directions with
- * sqrt(lambda) < tol, then Y <- Y V diag(lambda^-1/2) at the new stride --
- * all on the device; only the new rank comes back. Two passes give
- * CGS2-level orthogonality. */
-int chebOrthoCholQR2(GpuVectorStream *vs, V_ELE *Y, int nc, double tol, int passes)
-{
-  return gpu_vstream_orthoCholQR2(vs, Y, nc, tol, passes);
-}
-#endif
-
 /* Step 7: Rayleigh-Ritz: AY = A*Y, then H = Y^T AY (m x m), then cyclic
  * Jacobi for the Ritz values (eval, ascending) and vectors (evec[:,k] pairs
  * with eval[k]). AY is kept for the residual step. */
@@ -551,7 +539,7 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
   GpuVectorStream *vs = gpu_vstream_create(A, NS, nb, 0, param->verbose, !param->chebStream);
   if (vs == NULL) {
     if (commIsMaster(comm)) {
-      printf("ChebFD: gpu_vstream_init failed (bad arguments?).\n");
+      printf("ChebFD: gpu_vstream_create failed (bad arguments?).\n");
     }
     freeChebData(&d);
     chebFilterFree(&f);
@@ -615,7 +603,8 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
     SECTION_TIMER_START(chebTimer, CHEBT_ORTHO);
     NVTX_RANGE_PUSH_C("ChebFD.ortho", NVTX_C_ORTHO);
 #if CHEB_GPU
-    int m = chebOrthoCholQR2(vs, Y->entries, NS, 1e-8, 2);
+    /* rank-revealing Cholesky-QR, two passes (CGS2-level orthogonality) */
+    int m = gpu_vstream_orthoCholQR2(vs, Y->entries, NS, 1e-8, 2);
 #else
     int m = orthoMGS(nr, Y->entries, NS, 1e-8);
 #endif
