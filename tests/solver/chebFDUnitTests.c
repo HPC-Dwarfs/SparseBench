@@ -405,7 +405,54 @@ static int testOrthoMGS(void)
   off = gramOffDiagMax(e, nr, m);
   CHECK(off < 1e-6, "orthonormality residual %.3e too large after drop", off);
 
+  /* The rank decision must be scale invariant: a full-rank block scaled to
+   * column norms far below tol (as weakly amplified filter output can be)
+   * keeps every column, and a scaled exact copy is still dropped. */
+  fillRandomBlock(e, nr, nr, nc, 0x5ca1ab1eull);
+  for (CG_UINT r = 0; r < nr; r++) {
+    for (int k = 0; k < nc; k++) {
+      e[r * (CG_UINT)nc + k] *= (V_ELE)1e-12;
+    }
+  }
+  m = orthoMGS(nr, e, nc, 1e-8);
+  CHECK(m == nc, "tiny-scale block: m=%d expected %d (full rank)", m, nc);
+  off = gramOffDiagMax(e, nr, m);
+  CHECK(off < 1e-6, "orthonormality residual %.3e too large (tiny scale)", off);
+
+  fillRandomBlock(e, nr, nr, nc, 0x5ca1ab1eull);
+  for (CG_UINT r = 0; r < nr; r++) {
+    for (int k = 0; k < nc; k++) {
+      e[r * (CG_UINT)nc + k] *= (V_ELE)1e6;
+    }
+    e[r * (CG_UINT)nc + 5] = e[r * (CG_UINT)nc + 2];
+  }
+  m = orthoMGS(nr, e, nc, 1e-8);
+  CHECK(m == nc - 1, "large-scale rank-deficient block: m=%d expected %d", m, nc - 1);
+
   deallocate(e);
+  printf(ok ? "    PASS\n" : "");
+  return ok;
+}
+
+/* ---- Section 5b: chebGhostsSettled (Step 8 ghost test) ----------------- */
+
+static int testGhostsSettled(void)
+{
+  int ok = 1;
+  printf("  chebGhostsSettled:\n");
+
+  const double prev[3] = { 1e-3, 2e-2, 5e-1 };
+  const double same[3] = { 1.1e-3, 1.9e-2, 4.8e-1 }; /* stagnating: ghosts */
+  const double drop[3] = { 1e-4, 1.9e-2, 4.8e-1 };   /* one still converging */
+
+  CHECK(chebGhostsSettled(same, 3, prev, 3, 0.5) == 1, "stagnating set not settled");
+  CHECK(chebGhostsSettled(drop, 3, prev, 3, 0.5) == 0,
+      "converging residual (10x drop) treated as ghost");
+  CHECK(chebGhostsSettled(same, 2, prev, 3, 0.5) == 0, "count change treated as settled");
+  CHECK(chebGhostsSettled(same, 3, prev, -1, 0.5) == 0,
+      "first iteration (no history) treated as settled");
+  CHECK(chebGhostsSettled(NULL, 0, NULL, 0, 0.5) == 1, "empty sets not settled");
+
   printf(ok ? "    PASS\n" : "");
   return ok;
 }
@@ -512,6 +559,44 @@ static int testSolveChebFDEndToEnd(void)
   CHECK(
       found == 3, "found %d eigenpairs in [%.4f, %.4f], expected 3", found, lamLo, lamHi);
 
+  /* Completeness with a weak filter and NS/NT = 2: convergence is slow and
+   * in-interval pairs sit above sqrt(eps) for several iterations, so the
+   * solver must not stop until every target eigenvalue is found. */
+  {
+    int kc = n / 2, nt = 5;
+    double lo, hi;
+    tridiagEigenvalue(n, kc - nt / 2, &lo);
+    tridiagEigenvalue(n, kc + nt / 2, &hi);
+    double lo2, hi2;
+    tridiagEigenvalue(n, kc - nt / 2 - 1, &lo2);
+    tridiagEigenvalue(n, kc + nt / 2 + 1, &hi2);
+    /* window edges halfway to the neighbouring eigenvalues */
+    double wlo = 0.5 * (lo + lo2), whi = 0.5 * (hi + hi2);
+    if (wlo > whi) {
+      double t = wlo;
+      wlo      = whi;
+      whi      = t;
+    }
+    int expect = 0;
+    for (int k = 0; k < n; k++) {
+      double ev;
+      tridiagEigenvalue(n, k, &ev);
+      expect += (ev >= wlo && ev <= whi);
+    }
+    param.cheb.lam_lo = wlo;
+    param.cheb.lam_hi = whi;
+    param.cheb.Np     = 12;
+    param.cheb.NS     = 2 * expect;
+    param.itermax     = 400;
+    found             = solveChebFD(&comm, &param, &A);
+    CHECK(found == expect,
+        "weak filter: found %d eigenpairs in [%.4f, %.4f], expected %d",
+        found,
+        wlo,
+        whi,
+        expect);
+  }
+
   freeMatrix(&A);
   freeGMatrix(&gm);
   printf(ok ? "    PASS\n" : "");
@@ -525,13 +610,14 @@ int chebFDUnitTests(int argc, char **argv)
 
   printf("Running ChebFD unit tests:\n");
 
-  int results[7];
+  int results[8];
   int i        = 0;
   results[i++] = testChebFilterInit();
   results[i++] = testJacobiEigen();
   results[i++] = testFusedKernels();
   results[i++] = testApplyFilter();
   results[i++] = testOrthoMGS();
+  results[i++] = testGhostsSettled();
   results[i++] = testRayleighRitzAndResidual();
   results[i++] = testSolveChebFDEndToEnd();
 

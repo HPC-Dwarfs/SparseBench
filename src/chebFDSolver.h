@@ -23,10 +23,11 @@ extern void gershgorinBounds(CommType *comm, Matrix *A, double *a_out, double *b
 extern void applyFilter(Matrix *A, ChebFilter *f, DMatrix *X, DMatrix *U, DMatrix *W);
 
 #if defined(RUNTIME_BACKEND_IS_CUDA) || defined(RUNTIME_BACKEND_IS_HIP)
-// GPU only, Step 6 on a streamed search space: rank-revealing Cholesky-QR
-// (Loewdin form: Y <- Y V diag(lambda^-1/2) from the eigenpairs of Y^T Y,
-// directions with sqrt(lambda) < tol dropped), `passes` times (2 = CGS2-level
-// orthogonality). Y is the pinned host block at stride nc; on return it is
+// GPU only, Step 6 on a streamed search space: rank-revealing SVQB
+// (Y <- Y D V diag(lambda^-1/2) from the eigenpairs of the diagonally scaled
+// Gram matrix D Y^H Y D, D = diag(Y^H Y)^-1/2; directions with relative
+// singular value < tol dropped), `passes` times
+// (2 = CGS2-level orthogonality). Y is the pinned host block at stride nc; on return it is
 // repacked to stride m. G / eval / evec are nc*nc / nc / nc*nc host scratch.
 struct GpuVectorStream;
 extern int chebOrthoCholQR2(struct GpuVectorStream *vs,
@@ -39,8 +40,10 @@ extern int chebOrthoCholQR2(struct GpuVectorStream *vs,
     int passes);
 #endif
 
-// Step 6: rank-revealing CGS2 of the nr x nc row-major block e; returns the
-// accepted rank m <= nc and compacts/repacks columns in place.
+// Step 6: rank-revealing CGS2 of the nr x nc row-major block e; a column is
+// kept when its norm after projection is >= tol times its norm before
+// (relative). Returns the accepted rank m <= nc and compacts/repacks columns
+// in place.
 extern int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol);
 
 // Step 7 (inner): H = Y^H AY, written exactly Hermitian; shared by the
@@ -69,6 +72,14 @@ extern void computeRitzResidual(DMatrix *Y,
     V_ELE *evk,
     V_ELE *avbuf);
 
+// Step 8: ghost test. rej / prevRej hold the sorted residual norms of the
+// in-interval Ritz pairs rejected (> sqrt(eps)) in this and the previous
+// iteration; returns 1 when the counts match and no residual fell below
+// minRatio times its previous value (i.e. the rejected pairs are ghosts,
+// not slowly converging targets).
+extern int chebGhostsSettled(
+    const double *rej, int nrej, const double *prevRej, int nprev, double minRatio);
+
 // Step 8: 2-norm of a length-nr residual vector.
 extern double residualNorm(CG_UINT nr, V_ELE *avbuf);
 
@@ -90,6 +101,8 @@ typedef struct {
   double *accEval; // accepted (converged) in-interval eigenvalues (NS)
   int *sel;        // in-interval Ritz pair indices of the current iteration (NS)
   double *res2;    // their squared residual norms (NS)
+  double *rej;     // residuals of rejected in-interval pairs, sorted (NS)
+  double *prevRej; // the same for the previous iteration (NS)
 } ChebData;
 
 extern void allocChebData(ChebData *d, Matrix *m, int NS);

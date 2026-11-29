@@ -4,6 +4,7 @@
  * license that can be found in the LICENSE file. */
 #include "chebFDSolver.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,10 @@
 #else
 #define CHEB_GPU 0
 #endif
+
+/* A rejected Ritz residual that drops below this fraction of its previous
+ * value is still converging, i.e. not a ghost (see chebGhostsSettled). */
+#define CHEB_GHOST_MIN_RATIO 0.5
 
 // Spectrum bounds via Gershgorin's circle theorem.
 void gershgorinBounds(CommType *comm, Matrix *A, double *a_out, double *b_out)
@@ -126,18 +131,27 @@ static inline unsigned long long splitmix64(unsigned long long z)
   return z ^ (z >> 31);
 }
 
-/* Deterministic pseudo-random fill of the search block, hashed from
- * (row, column, rank) so it is order-independent; loop over rows for NUMA
- * first-touch. Rows >= nr are SCS padding and are zeroed. The block is
- * host memory on every build (pinned on GPU builds), so this runs on the
- * host everywhere. */
-static void randomInitBlock(CommType *comm, CG_UINT nr, CG_UINT vecRows, V_ELE *e, int nv)
+/* Deterministic pseudo-random fill of columns [c0, nv) of the stride-nv
+ * search block, hashed from (row, column, rank, salt) so it is
+ * order-independent; loop over rows for NUMA first-touch. Rows >= nr are SCS
+ * padding and are zeroed. salt 0 reproduces the original start block; the
+ * restart refill passes the iteration number so refilled columns are fresh.
+ * The block is host memory on every build (pinned on GPU builds), so this
+ * runs on the host everywhere. */
+static void randomFillCols(CommType *comm,
+    CG_UINT nr,
+    CG_UINT vecRows,
+    V_ELE *e,
+    int nv,
+    int c0,
+    unsigned long long salt)
 {
-  unsigned long long rankKey = (unsigned long long)comm->rank * 0xD1B54A32D192ED03ull;
+  unsigned long long rankKey = (unsigned long long)comm->rank * 0xD1B54A32D192ED03ull +
+                               salt * 0xA0761D6478BD642Full;
 #pragma omp parallel for schedule(OMP_SCHEDULE)
   for (CG_UINT r = 0; r < vecRows; r++) {
     if (r < nr) {
-      for (int k = 0; k < nv; k++) {
+      for (int k = c0; k < nv; k++) {
         unsigned long long key = rankKey + (unsigned long long)r * 0x9E3779B97F4A7C15ull +
                                  (unsigned long long)k * 0xC2B2AE3D27D4EB4Full;
         unsigned long long h   = splitmix64(key);
@@ -153,11 +167,59 @@ static void randomInitBlock(CommType *comm, CG_UINT nr, CG_UINT vecRows, V_ELE *
         e[r * (CG_UINT)nv + (CG_UINT)k] = VCONST(rv, iv);
       }
     } else {
-      for (int k = 0; k < nv; k++) {
+      for (int k = c0; k < nv; k++) {
         e[r * (CG_UINT)nv + (CG_UINT)k] = (V_ELE)0.0;
       }
     }
   }
+}
+
+static void randomInitBlock(CommType *comm, CG_UINT nr, CG_UINT vecRows, V_ELE *e, int nv)
+{
+  randomFillCols(comm, nr, vecRows, e, nv, 0, 0);
+}
+
+/* Re-stride a row-major block in place from m to ns >= m columns (all
+ * vecRows rows); columns [m, ns) are left for the caller to fill. Serial and
+ * descending in r and i: the new slot r*ns+i lies above every not-yet-moved
+ * old slot r'*m+j (r' < r, or r' == r and j < i). */
+static void expandStride(CG_UINT vecRows, V_ELE *e, int m, int ns)
+{
+  if (ns == m) {
+    return;
+  }
+  for (CG_UINT r = vecRows; r-- > 0;) {
+    for (int i = m; i-- > 0;) {
+      e[r * (CG_UINT)ns + (CG_UINT)i] = e[r * (CG_UINT)m + (CG_UINT)i];
+    }
+  }
+}
+
+/* Step 8 ghost test. rej / prevRej are the residual norms, sorted
+ * ascending, of the in-interval Ritz pairs rejected (residual > sqrt(eps))
+ * in this and in the previous iteration. Ghosts are pairs whose residual
+ * "remains" large (paper Sec. 3.1, Step 7); a not-yet-converged target pair
+ * instead shrinks by roughly the filter damping factor per iteration. The
+ * rejected set counts as settled when it has the same size as last time and
+ * no residual fell below minRatio times its previous value. */
+int chebGhostsSettled(
+    const double *rej, int nrej, const double *prevRej, int nprev, double minRatio)
+{
+  if (nrej != nprev) {
+    return 0;
+  }
+  for (int i = 0; i < nrej; i++) {
+    if (rej[i] < minRatio * prevRej[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int cmpDouble(const void *a, const void *b)
+{
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
 }
 
 /* Roofline-style accounting for one whole-block matrix pass (one SpMMV over
@@ -242,8 +304,10 @@ void applyFilter(Matrix *A, ChebFilter *f, DMatrix *X, DMatrix *U, DMatrix *W)
 }
 
 /* Step 6: rank-revealing CGS2 over the columns of the row-major block e
- * (nr x nc, stride nc). Keeps columns with norm > tol, compacts them to the
- * front, repacks to stride m, returns m. All m projections run as one
+ * (nr x nc, stride nc). Keeps a column when its norm after projection is at
+ * least tol times its norm before projection (relative, so the decision does
+ * not depend on the unnormalized filter output's scale), compacts kept
+ * columns to the front, repacks to stride m, returns m. All m projections run as one
  * unit-stride pass into coefs[0:m] instead of a ddot_stride/waxpby_stride
  * pair per column pair: per-pair primitives fork a parallel region each and
  * walk stride-nc columns, which is O(nc^2) fork/joins with a cache-hostile
@@ -255,6 +319,12 @@ int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol)
   V_ELE *coefs = (V_ELE *)allocate(ARRAY_ALIGNMENT, (size_t)nc * sizeof(V_ELE));
 
   for (int k = 0; k < nc; k++) {
+    V_ELE nrm2in;
+    ddot_stride(nr, &e[k], nc, &e[k], nc, &nrm2in);
+    double nrmIn = sqrt(VREAL(nrm2in));
+    if (!(nrmIn > 0.0)) {
+      continue; /* zero (or NaN) column -> drop */
+    }
     for (int pass = 0; pass < 2 && m > 0; pass++) {
       for (int j = 0; j < m; j++) {
         coefs[j] = (V_ELE)0.0;
@@ -280,8 +350,8 @@ int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol)
     V_ELE nrm2;
     ddot_stride(nr, &e[k], nc, &e[k], nc, &nrm2); /* <e_k, e_k>, real >= 0 */
     double nrm = sqrt(VREAL(nrm2));
-    if (nrm < tol) {
-      continue; /* linearly dependent -> drop */
+    if (nrm < tol * nrmIn) {
+      continue; /* numerically in the span of the kept columns -> drop */
     }
     V_ELE inv = (V_ELE)(1.0 / nrm);
     /* e[:,k] *= inv ; if compacting, e[:,m] = e[:,k] */
@@ -305,10 +375,17 @@ int orthoMGS(CG_UINT nr, V_ELE *e, int nc, double tol)
 }
 
 #if CHEB_GPU
-/* Step 6 on a streamed search space: rank-revealing Cholesky-QR in Loewdin
- * form. Per pass: G = Y^T Y (one row-chunk pass), eigenpairs of the m x m G
- * on the host, drop directions with sqrt(lambda) < tol, then one block
- * update Y <- Y V diag(lambda^-1/2) written at the new stride. Two passes
+/* Step 6 on a streamed search space: rank-revealing SVQB (Stathopoulos &
+ * Wu), the method the paper recommends. Per pass: G = Y^H Y (one row-chunk
+ * pass), diagonal scaling Gs = D G D with D = diag(G)^-1/2 so the rank
+ * decision is relative and independent of the column scales, eigenpairs of
+ * Gs on the host, drop directions with sqrt(lambda) < tol*sqrt(lambda_max),
+ * then one block update Y <- Y D V diag(lambda^-1/2) at the new stride.
+ * With tol = 1e-8 this is SVQB's lambda < ~eps*lambda_max cut. Do not raise
+ * it towards sqrt(m eps) ~ 1e-6: a strong filter leaves genuine components
+ * at that relative level, and dropping them every iteration puts a ~1e-7
+ * floor under the Ritz residuals. Keeping a few noise directions instead is
+ * harmless (the second pass re-orthonormalizes them). Two passes
  * give CGS2-level orthogonality; ~6 block transfers instead of the ~4*nc
  * full-block passes of column-wise CGS2. */
 int chebOrthoCholQR2(GpuVectorStream *vs,
@@ -320,34 +397,51 @@ int chebOrthoCholQR2(GpuVectorStream *vs,
     V_ELE *evec,
     int passes)
 {
-  int m = nc;
+  int m     = nc;
+  double *d = (double *)allocate(ARRAY_ALIGNMENT, (size_t)nc * sizeof(double));
   for (int pass = 0; pass < passes && m > 0; pass++) {
     gpu_vstream_gram(vs, Y, NULL, m, G);
+
+    /* D = diag(G)^-1/2; a zero column gets d = 0, i.e. an all-zero row and
+     * column in Gs and hence a zero eigenvalue that is dropped below. */
+    for (int i = 0; i < m; i++) {
+      double gii = VREAL(G[(size_t)i * m + i]);
+      d[i]       = (gii > 0.0) ? 1.0 / sqrt(gii) : 0.0;
+    }
+    for (int i = 0; i < m; i++) {
+      for (int j = 0; j < m; j++) {
+        G[(size_t)i * m + j] *= (V_ELE)(d[i] * d[j]);
+      }
+    }
     jacobiEigen(G, m, eval, evec);
 
-    /* jacobiEigen returns eval ascending, so the linearly dependent
-     * directions (sqrt(lambda) < tol) are a leading prefix: drop it. */
-    int j0 = 0;
-    while (j0 < m && sqrt(fmax(eval[j0], 0.0)) < tol) {
+    /* jacobiEigen returns eval ascending, so the dropped directions are a
+     * leading prefix. */
+    double lmax   = fmax(eval[m - 1], 0.0);
+    double cut    = tol * sqrt(lmax);
+    int j0        = 0;
+    while (j0 < m && !(sqrt(fmax(eval[j0], 0.0)) >= cut && eval[j0] > 0.0)) {
       j0++;
     }
     int mNew = m - j0;
     if (mNew == 0) {
-      return 0;
+      m = 0;
+      break;
     }
-    /* B (m x mNew, row-major) = kept eigenvectors scaled by lambda^-1/2
-     * (the Loewdin scaling is real even for complex G). G is no longer
-     * needed and is at least m*m: reuse it for B. */
+    /* B (m x mNew, row-major) = D * kept eigenvectors * lambda^-1/2 (all
+     * scalings real, also for complex G). G is no longer needed and is at
+     * least m*m: reuse it for B. */
     V_ELE *B = G;
     for (int j = j0; j < m; j++) {
       double inv = 1.0 / sqrt(eval[j]);
       for (int i = 0; i < m; i++) {
-        B[(size_t)i * mNew + (j - j0)] = evec[(size_t)i * m + j] * (V_ELE)inv;
+        B[(size_t)i * mNew + (j - j0)] = evec[(size_t)i * m + j] * (V_ELE)(d[i] * inv);
       }
     }
     gpu_vstream_update(vs, Y, m, B, mNew);
     m = mNew;
   }
+  deallocate(d);
   return m;
 }
 #endif
@@ -555,6 +649,14 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
   double *accEval = d.accEval;
   int *sel        = d.sel;
   double *res2    = d.res2;
+  double *rej     = d.rej;
+  double *prevRej = d.prevRej;
+  /* Restart refill target: the requested NS, but never more than the matrix
+   * dimension (at most nr independent vectors exist; ChebFD is
+   * single-process, so nr is the global dimension). */
+  const int NSfill = ((CG_UINT)NS < nr) ? NS : (int)nr;
+  int prevNT      = -1; /* accepted / rejected counts of the previous iteration */
+  int prevNrej    = -1;
 #if CHEB_GPU
   (void)u; /* host-recurrence scratch; the GPU solver streams Y instead */
   (void)w;
@@ -718,9 +820,13 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
       res2[t]  = r * r;
     }
 #endif
+    int nrej = 0;
     for (int t = 0; t < nsel; t++) {
       int k      = sel[t];
       double res = sqrt(res2[t]);
+      if (res > accThresh) {
+        rej[nrej++] = res; /* ghost candidate */
+      }
       if (res < minres_in) {
         minres_in = res;
       }
@@ -750,24 +856,56 @@ int solveChebFD(CommType *comm, Parameter *param, Matrix *A)
       /* Max over ALL in-interval pairs: maxres covers only accepted ones and
        * would print a bogus 0.000e+00 when nothing is accepted yet. */
       printf("iter %d: search rank m=%d, target pairs found=%d, "
-             "max residual=%.3e (accepted max=%.3e)\n",
+             "max residual=%.3e (accepted max=%.3e), rejected=%d\n",
           iter,
           m,
           NT_found,
           maxres_in,
-          maxres);
+          maxres,
+          nrej);
     }
 
-    if (NT_found > 0 && maxres <= tol) {
+    /* Step 8a: every in-interval Ritz pair is converged (<= eps) or a ghost.
+     * With no rejected pairs this is exactly the paper's criterion. With
+     * rejected pairs, they only count as ghosts once the accepted count and
+     * the rejected residuals have stopped moving (see chebGhostsSettled);
+     * otherwise a target pair still above sqrt(eps) would be dropped from
+     * the result and the solver would stop early. */
+    qsort(rej, (size_t)nrej, sizeof(double), cmpDouble);
+    int settled = (nrej == 0) ||
+                  (NT_found == prevNT &&
+                      chebGhostsSettled(rej, nrej, prevRej, prevNrej, CHEB_GHOST_MIN_RATIO));
+    if (NT_found > 0 && maxres <= tol && settled) {
       if (commIsMaster(comm)) {
-        printf("ChebFD converged after %d iterations.\n", iter);
+        printf("ChebFD converged after %d iterations (%d ghost pair%s discarded).\n",
+            iter,
+            nrej,
+            nrej == 1 ? "" : "s");
       }
       NVTX_RANGE_POP();
       break;
     }
+    prevNT   = NT_found;
+    prevNrej = nrej;
+    for (int t = 0; t < nrej; t++) {
+      prevRej[t] = rej[t];
+    }
 
-    /* Alg. 3.1, Step 8b: restart from the m orthonormal filtered vectors. */
-    NS = m;
+    /* Alg. 3.1, Step 8b: restart from the m orthonormal filtered vectors,
+     * topped up with fresh random vectors so the search space stays at the
+     * requested NS (paper Step 6): a shrinking search space lowers NS/NT and
+     * with it the convergence rate. Y is at stride m on all vecRows rows
+     * here (orthoMGS + repad on the host, the block update on the GPU). */
+    if (m < NSfill) {
+      expandStride(Y->nr, Y->entries, m, NSfill);
+      randomFillCols(comm, nr, Y->nr, Y->entries, NSfill, m, (unsigned long long)iter);
+      if (commIsMaster(comm) && param->verbose) {
+        printf("  [dbg] refilled search space %d -> %d with random vectors\n", m, NSfill);
+      }
+      NS = NSfill;
+    } else {
+      NS = m;
+    }
     NVTX_RANGE_POP();
   }
   SECTION_TIMER_STOP(chebTimer, CHEBT_SPAN);
@@ -902,6 +1040,8 @@ void allocChebData(ChebData *d, Matrix *m, int NS)
   d->accEval = (double *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(double));
   d->sel     = (int *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(int));
   d->res2    = (double *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(double));
+  d->rej     = (double *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(double));
+  d->prevRej = (double *)allocate(ARRAY_ALIGNMENT, (size_t)NS * sizeof(double));
 }
 
 void freeChebData(ChebData *d)
@@ -918,4 +1058,6 @@ void freeChebData(ChebData *d)
   deallocate(d->accEval);
   deallocate(d->sel);
   deallocate(d->res2);
+  deallocate(d->rej);
+  deallocate(d->prevRej);
 }

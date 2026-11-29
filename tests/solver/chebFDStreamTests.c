@@ -351,6 +351,20 @@ static int testUpdateAndOrtho(void)
       double offd = maxDevFromIdentity(G, m);
       CHECK(offd < 1e-12, "Y^H Y - I max|.|=%.3e after rank-deficient CholQR2", offd);
     }
+
+    /* Scale invariance: a full-rank block with tiny column norms keeps its
+     * rank (an absolute cutoff on sqrt(lambda) would drop every column). */
+    memcpy(yH.entries, y0.entries, sz * sizeof(V_ELE));
+    for (size_t t = 0; t < sz; t++) {
+      yH.entries[t] *= (V_ELE)1e-12;
+    }
+    m = chebOrthoCholQR2(vs, yH.entries, NS, 1e-8, G, eval, evec, 2);
+    CHECK(m == NS, "tiny-scale block: m=%d, expected %d", m, NS);
+    if (m > 0) {
+      gpu_vstream_gram(vs, yH.entries, NULL, m, G);
+      double offd = maxDevFromIdentity(G, m);
+      CHECK(offd < 1e-12, "Y^H Y - I max|.|=%.3e after tiny-scale CholQR2", offd);
+    }
     deallocate(G);
     deallocate(eval);
     deallocate(evec);
